@@ -465,6 +465,8 @@ class PlacementResult:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class ContactReport:
+    """A clearance measurement. Set diagnostics['needs_hint'] to abstain before binding."""
+
     mesh: Mesh
     iterations: int
     max_violation_m: float

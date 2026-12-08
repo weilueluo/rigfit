@@ -251,16 +251,24 @@ class RigFitPipeline:
                 continue
             if placed.mesh is None:
                 raise ValueError(f"{name}: placement returned no mesh")
-            contacts[name] = contact.solve(ctx, part, placed)
-            skin = transfer.transfer(ctx, part, placed, contacts[name])
+            outcome = contact.solve(ctx, part, placed)
+            contacts[name] = outcome
+            needs_hint = bool(outcome.diagnostics.get("needs_hint", False))
+            parts[name].update(
+                contact_status="needs_hint" if needs_hint else "completed",
+                contact_iterations=outcome.iterations,
+                contact_max_violation_m=outcome.max_violation_m,
+                contact_diagnostics=dict(outcome.diagnostics),
+            )
+            raw[name] = placed.mesh
+            if needs_hint:
+                continue
+            skin = transfer.transfer(ctx, part, placed, outcome)
             skin = replace(
                 skin, mesh=replace(skin.mesh, name=name), fitted=replace(skin.fitted, name=name)
             )
             skins[name] = skin
-            parts[name].update(
-                contact_max_violation_m=contacts[name].max_violation_m, skin=dict(skin.diagnostics)
-            )
-            raw[name] = placed.mesh
+            parts[name]["skin"] = dict(skin.diagnostics)
             if cfg.qa:
                 points = placed.mesh.vertices[np.unique(placed.mesh.faces)]
                 distances = np.concatenate([s.signed_distance(points) for s in raw_surfaces])

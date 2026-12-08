@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
+from types import ModuleType
 
 import pytest
 
@@ -60,6 +61,32 @@ def test_joint_region_uses_skinned_geometry_on_mixed_base(humanoid, box):
     actual = rigfit.fit(mixed, [part], config=cfg)
     assert actual.placements["loop"].diagnostics == expected.placements["loop"].diagnostics
     assert actual.reference.base_mesh_count == 2
+
+
+def test_s5_slot_propagates_contact_abstention_and_blocks_export(box, tmp_path, monkeypatch):
+    class FrozenContact:
+        def solve(self, ctx, part, placement):
+            return ContactReport(
+                placement.mesh,
+                1,
+                0.02,
+                {"needs_hint": True, "crossing_status": "infeasible_rigid_pose"},
+            )
+
+    p = rigfit.PartSpec("socket", box(), preplaced=True)
+    q = replace(p, name="nut", over=("socket",))
+    module = ModuleType("rigfit.stages.contact_s5")
+    module.S5 = FrozenContact
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    out, report = tmp_path / "partial.glb", tmp_path / "fit.json"
+    result = rigfit.fit(
+        box(), (q, p), config=rigfit.FitConfig(contact="S5"), output=out, report=report
+    )
+    data = json.loads(report.read_bytes())
+    assert data["status"] == "needs_hint" and not out.exists() and not result.skins
+    assert data["parts"]["socket"]["contact_diagnostics"] == result.contacts["socket"].diagnostics
+    assert data["parts"]["socket"]["contact_status"] == "needs_hint"
+    assert data["parts"]["nut"]["diagnostics"]["reason"] == "lower layer abstained"
 
 
 def test_cli_commands_and_missing_observation(box, tmp_path, capsys):

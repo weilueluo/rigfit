@@ -30,6 +30,8 @@ rigfit fit assembly.json -o fit.glb --placement P1 --vision onnx --vision-option
 
 Physical distances used by stages are fractions of the base extent, its longest axis-aligned bounding-box side. `gap_ratio` defaults to 0.0015. `contact_iterations` caps `S2` iterations. `S2` fits vertex clearance constraints; edge-only intersections can remain. Read the QA crossing and containment counts even when its vertex residual is zero.
 
+The fit report retains each solver's JSON-compatible `contact_diagnostics`, iteration count and maximum clearance violation. Returning `ContactReport(..., diagnostics={"needs_hint": True, ...})` blocks binding of that part, skips dependent layers, and suppresses assembly export. Unresolved crossings and clearance residuals are measurements; they do not imply a certificate of feasibility.
+
 `W2` welds source positions, interpolates barycentric body weights, and accepts nearby constraints with normal deviation at most 30 degrees. Unmatched regions extend constraints along the surface graph; disconnected regions use a bone-distance fallback. The free system uses welded cotangent stiffness and lumped area mass. This discretization is not an intrinsic remesher. `_HANG=1` vertices stay fixed; declared inner walls copy outer weights. Rigid seating searches a bounded translation per joint across the sampled poses. `harmonize_ratio=0` disables this step.
 
 For `mode="strap"` with two or more named joints in `bone_chain`, `W2` and `W3` blend the first and last joint by projecting each vertex onto the segment between their origins. For a curved attachment, use `mode="chain"` and a parent-to-child path.
