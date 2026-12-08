@@ -25,38 +25,49 @@ def _envelope(n, e, lengths, ids, heights):
 
 
 def strain_guard(rest, x, e):
-    """Keep a proposed displacement local without scaling back the entire garment.
-
-    On overstretched material, upper/lower graph-distance cones bound the slope of
-    each displacement coordinate. Their median with zero is Lipschitz, preserves
-    an untouched vertex exactly, and cannot amplify or reverse a proposed move.
-    """
+    """Attenuate actual edge strain; allow isometric bending and preserve untouched material."""
     a, b = e.T
-    length = np.linalg.norm(rest[a] - rest[b], axis=1)
-    deformed = np.linalg.norm(x[a] - x[b], axis=1)
-    if not np.any((deformed < 0.85 * length) | (deformed > 1.25 * length)):
+    p = rest[a] - rest[b]
+    displacement = x - rest
+    q = displacement[a] - displacement[b]
+    ll = np.einsum("ni,ni->n", p, p)
+    pq = np.einsum("ni,ni->n", p, q)
+    qq = np.einsum("ni,ni->n", q, q)
+    final = ll + 2 * pq + qq
+    if not np.any((final < 0.85**2 * ll) | (final > 1.25**2 * ll)):
         return x
+
+    # For equal endpoint attenuation t, |p+t*q|² is a scalar quadratic.
+    # Find the first positive crossing of either inner bound. Reserve 5%
+    # of each edge length for *differences* between endpoint attenuations.
+    stretch, shrink = (1.20**2 - 1) * ll, (1 - 0.90**2) * ll
+    den = np.sqrt(pq**2 + qq * stretch) + pq
+    cap = np.minimum(1, np.divide(stretch, den, out=np.ones_like(ll), where=den > 0))
+    cap[(ll == 0) & (qq > 0)] = 0
+    disc = pq**2 - qq * shrink
+    compress = (pq < 0) & (disc > 0)
+    cap[compress] = np.minimum(
+        cap[compress], shrink[compress] / (np.sqrt(disc[compress]) - pq[compress])
+    )
     n = len(x)
-    source = np.full(n, n)
-    budget = 0.15 * length / np.sqrt(3)
+    local = np.ones(n)
+    np.minimum.at(local, a, cap)
+    np.minimum.at(local, b, cap)
+    ids = np.flatnonzero(local < 1)
+    speed = np.linalg.norm(displacement, axis=1)
+    speed = np.maximum(speed[a], speed[b])
+    budget = np.divide(0.05 * np.sqrt(ll), speed, out=np.ones_like(ll), where=speed > 0)
+    # The greatest graph-Lipschitz minorant of the safe local factors keeps
+    # |t_a-t_b| * max(|u_a|, |u_b|) within that reserved edge budget.
     graph = sparse.csr_matrix(
-        (np.r_[budget, budget, np.zeros(n)], (np.r_[a, b, source], np.r_[b, a, np.arange(n)])),
+        (np.r_[budget, budget, local[ids]], (np.r_[a, b, np.full(len(ids), n)], np.r_[b, a, ids])),
         shape=(n + 1, n + 1),
     )
-    start = graph.indptr[n]
-    displacement = x - rest
-    for v in displacement.T:
-        if not np.any(v):
-            continue
-        low, high = v.min(), v.max()
-        graph.data[start:] = v - low
-        lower = low + dijkstra(graph, indices=n, directed=True)[:n]
-        graph.data[start:] = high - v
-        upper = high - dijkstra(graph, indices=n, directed=True)[:n]
-        v[:] = np.clip(
-            np.maximum(lower, np.minimum(0.0, upper)), np.minimum(0.0, v), np.maximum(0.0, v)
-        )
-    return rest + displacement
+    factor = np.minimum(1.0, dijkstra(graph, indices=n, directed=True, limit=1.0)[:n])
+    reduced = factor < 1
+    out = x.copy()
+    out[reduced] = rest[reduced] + factor[reduced, None] * displacement[reduced]
+    return out
 
 
 def _support_height(field, p, d, reach, gap, samples=None):

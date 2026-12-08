@@ -218,6 +218,22 @@ def test_local_strain_guard_preserves_remote_anchors_and_coherent_motion():
     np.testing.assert_array_equal(strain_guard(rest, rest + [0, 0, 0.2], e), rest + [0, 0, 0.2])
 
 
+def test_strain_on_one_sheet_does_not_suppress_isometric_bending_on_another():
+    from rigfit.core.transforms import so3_exp
+    from rigfit.stages._contact_support import strain_guard
+
+    patch = _patch(9, lambda x, y: 0 * x)
+    n = len(patch.vertices)
+    x = np.vstack((patch.vertices, patch.vertices + [0, 0, 0.3]))
+    f = np.vstack((patch.faces, patch.faces + n))
+    trial = x.copy()
+    trial[0] += [0.2, 0.3, 0.1]
+    trial[n:] = x[n:] @ so3_exp([0.6, 0.1, 0]).T
+    out = strain_guard(x, trial, edges(f))
+    assert np.linalg.norm(out[0] - x[0]) < np.linalg.norm(trial[0] - x[0])
+    np.testing.assert_allclose(out[n:], trial[n:], atol=1e-14)
+
+
 def test_unresolvable_rigid_contact_cannot_eject_an_attachment(context, box):
     pytest.importorskip("open3d")
     base = box()
