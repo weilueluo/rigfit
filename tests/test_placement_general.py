@@ -161,6 +161,19 @@ def test_arch_is_supported_by_its_ceiling_not_its_flaps():
     assert center[2] + h == pytest.approx(0.5, abs=0.012)
 
 
+def test_hanging_attachment_uses_joint_ceiling_not_upper_skin(context, humanoid, box):
+    raw = box(size=(0.55, 0.04, 1.1))
+    part = PartSpec(
+        "sheet", raw, mode="drape", bones=("Spine",), enclose=False, source_forward=(0, -1, 0)
+    )
+    ctx = context(humanoid, part)
+    ceiling = humanoid.skeleton.globals()[1, 2, 3]
+    points = box((0, 0, ceiling + 0.07), (0.6, 0.18, 0.08)).vertices
+    ctx = replace(ctx, target=replace(ctx.target, points=points))
+    result = P0().place(ctx, part, raw, VisionResult(()))
+    assert np.quantile(result.mesh.vertices @ ctx.up, 0.92) == pytest.approx(ceiling)
+
+
 def test_long_enclosure_stays_coaxial_and_collar_remains_at_attachment(context, box):
     from rigfit import Asset, Skeleton
 

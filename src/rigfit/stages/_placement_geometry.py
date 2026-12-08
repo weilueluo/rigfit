@@ -228,6 +228,10 @@ def prior(ctx, part, mesh):
         support_level((body, *lower), center, n, target.points, region) + gap for n in support_axes
     ]
     cloth = part.mode in ("deformable", "drape", "wrap", "sleeved", "sleeveless")
+    ceiling = np.quantile(target.points @ up, 0.97)
+    if target.joint is not None and ctx.skeleton is not None:
+        heads = (ctx.palette @ np.linalg.inv(ctx.skeleton.inverse_bind_matrices))[:, :3, 3]
+        ceiling = np.max(heads[list(target.chain or (target.joint,))] @ up)
     best = None
     for i, native_up in enumerate((np.eye(3)[2], np.eye(3)[1])):
         fwd = np.array([0, -1, 0]) if i == 0 else np.array([0, 0, 1])
@@ -327,7 +331,13 @@ def prior(ctx, part, mesh):
                 # cavity over placing a different orientation outside the body.
                 key = (not (enclosed or arch > 0.15), loss)
                 if best is None or key < best[0]:
-                    best = (key, affine(r, fit_scale, c, pivot), floor)
+                    best = (key, affine(r, fit_scale, c, pivot), floor, hanging and not enclosed)
     if best is None:
         raise ValueError("degenerate part orientation or target region")
-    return best[1], pivot, best[2]
+    _, mat, floor, hanging = best
+    if hanging:
+        # A lower joint ceiling locates the attachment; it is not evidence for
+        # flipping a front/back support or choosing a different native up axis.
+        height = v @ (mat[:3, :3].T @ up) + mat[:3, 3] @ up
+        mat[:3, 3] += (ceiling - np.quantile(height, 0.92)) * up
+    return mat, pivot, floor

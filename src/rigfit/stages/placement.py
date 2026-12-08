@@ -18,6 +18,8 @@ from ._placement_geometry import prior as _prior
 
 __all__ = ["P0", "P1", "P2", "P3", "select_views"]
 
+_VISUAL_SCALE = (0.85, 1.15)
+
 
 def select_views(views, count):
     views = sorted(
@@ -174,7 +176,9 @@ def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
             start = s
             for sign in (-1, 1):
                 trial_scale = np.clip(
-                    start * np.exp(sign * step * 0.2), max(0.85, lower / scale0), 1.18
+                    start * np.exp(sign * step * 0.2),
+                    max(_VISUAL_SCALE[0], lower / scale0),
+                    _VISUAL_SCALE[1],
                 )
                 trial = evaluate(yaw, trial_scale, shift)
                 if loss(trial) < loss(best):
@@ -227,9 +231,13 @@ def _scores(ctx, views):
     return score
 
 
-def _register(ctx, m, prior, pivot, views, lower, score):
+def _register(ctx, m, prior, pivot, views, lower, score, *, bounded=False):
     base = apply(prior, pivot)
     old_scale = np.cbrt(np.linalg.det(prior[:3, :3]))
+    upper = np.inf
+    if bounded:
+        lower = max(lower, old_scale * _VISUAL_SCALE[0])
+        upper = old_scale * _VISUAL_SCALE[1]
     rotation = prior[:3, :3] / old_scale
     rows = np.vstack([v.projection[:, :3] for v in views])
     rect = []
@@ -254,7 +262,9 @@ def _register(ctx, m, prior, pivot, views, lower, score):
             spans.extend(((hi - lo)[valid] / s[valid]).tolist())
             mids.extend((xy.max(0) + xy.min(0)) / 2)
             targets.extend((hi + lo) / 2 - v.projection[:, 3])
-        scale = max(lower, np.median(spans) if spans else old_scale, old_scale * 1e-6)
+        scale = np.clip(
+            np.median(spans) if spans else old_scale, max(lower, old_scale * 1e-6), upper
+        )
         center = base + np.linalg.pinv(rows) @ (
             np.array(targets) - np.array(mids) * scale - rows @ base
         )
@@ -270,7 +280,7 @@ def _register(ctx, m, prior, pivot, views, lower, score):
                 change = sign * step
                 cand = _affine(
                     so3_exp(np.eye(3)[axis - 3] * change * 3) @ r if 3 <= axis < 6 else r,
-                    max(lower, s * np.exp(change)) if axis == 6 else s,
+                    np.clip(s * np.exp(change), lower, upper) if axis == 6 else s,
                     c + np.eye(3)[axis] * change * ctx.scale if axis < 3 else c,
                     pivot,
                 )
@@ -347,6 +357,8 @@ def _tube(ctx, part, fitted):
         return fitted
     v = fitted.vertices
     axis = np.linalg.svd(v - v.mean(0), full_matrices=False)[2][0]
+    if axis[np.argmax(abs(axis))] < 0:
+        axis = -axis
     if (points[-1] - points[0]) @ axis < 0:
         axis = -axis
     z = v @ axis
@@ -509,7 +521,8 @@ class P0:
             details["views"] = [v.name for v in views]
         if views:
             score = _scores(ctx, views)
-            mat, loss = _register(ctx, mesh, mat, pivot, views, lower, score)
+            bounded = self.view_count == 4
+            mat, loss = _register(ctx, mesh, mat, pivot, views, lower, score, bounded=bounded)
             losses = score(mesh, mat, individual=True)
             consistent = [view for view, err in zip(views, losses) if err <= 0.4]
             if 0 < len(consistent) < len(views):
@@ -518,14 +531,16 @@ class P0:
                 ]
                 views, score = consistent, _scores(ctx, consistent)
                 details["views"] = [v.name for v in views]
-                mat, loss = _register(ctx, mesh, prior, pivot, views, lower, score)
+                mat, loss = _register(ctx, mesh, prior, pivot, views, lower, score, bounded=bounded)
             scale = np.cbrt(np.linalg.det(mat[:3, :3]))
             _, center, spans = _region(ctx, part)
             floor = _aperture(
                 ctx, part, Surface(mesh), Surface(ctx.body), pivot, mat[:3, :3] / scale, center
             )
             details["minimum_scale"] = float(floor)
-            if scale < floor:
+            if bounded and floor > _VISUAL_SCALE[1] * np.cbrt(np.linalg.det(prior[:3, :3])):
+                details["fallback"] = "registered aperture outside anatomical scale range"
+            elif scale < floor:
                 mat = _affine(mat[:3, :3] / scale, floor, apply(mat, pivot), pivot)
             details["silhouette_loss"] = loss
             radius = max(0.5 * spans.max(), np.linalg.norm(apply(prior, pivot) - center))

@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
@@ -33,6 +35,7 @@ def test_calibrated_recovery(context, box, solver, count):
     mesh = box(size=(0.45, 0.24, 0.31))
     part = PartSpec("part", mesh, anchor=(0, -0.55, 0), views=_views(mesh))
     ctx = context(box(), part)
+    ctx = replace(ctx, target=replace(ctx.target, points=mesh.vertices + part.anchor))
     obs = PrecomputedMaskVision().observe(ctx, part)
     result = solver().place(ctx, part, mesh, obs)
     assert result.status == "placed", result.diagnostics
@@ -55,6 +58,24 @@ def test_enclosing_scale_and_mirrored_winding(context, humanoid, box):
     assert len(r.mesh.vertices) == 2 * len(m.vertices)
     assert [i[-1] for i in r.instances] == [3, 4]
     np.testing.assert_equal(r.mesh.faces[len(m.faces) :] - len(m.vertices), m.faces[:, [0, 2, 1]])
+
+
+@pytest.mark.parametrize("factor", [0.72, 1.30])
+def test_complete_concept_masks_cannot_override_anatomical_scale(context, box, factor):
+    m = box(size=(0.45, 0.24, 0.31))
+    p = PartSpec(
+        "panel", m, anchor=(0, -0.55, 0), views=_views(m.with_vertices(factor * m.vertices))
+    )
+    c = context(box(), p)
+    c = replace(c, target=replace(c.target, points=m.vertices + p.anchor))
+    prior = P0().place(c, p, m, VisionResult(()))
+    out = P3().place(c, p, m, PrecomputedMaskVision().observe(c, p))
+    ratio = np.cbrt(np.linalg.det(out.transform[:3, :3]) / np.linalg.det(prior.transform[:3, :3]))
+    assert 0.85 - 1e-9 <= ratio <= 1.15 + 1e-9
+    if "fallback" in out.diagnostics:
+        np.testing.assert_array_equal(out.transform, prior.transform)
+    else:
+        assert (ratio - 1) * (factor - 1) > 0
 
 
 def test_gate_abstains_and_contact_reduces_penetration(context, box):
