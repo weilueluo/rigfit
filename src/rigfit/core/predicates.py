@@ -1,0 +1,164 @@
+"""Closed-set intersections on binary64 coordinates, with exact dyadic fallback."""
+
+import numpy as np
+
+from .topology import edges
+from .types import Mesh
+
+__all__ = ["coplanar_intersection", "count_crossings", "edge_triangle_intersection", "orient3d"]
+
+
+def _integer_points(points):
+    ratios = [float(x).as_integer_ratio() for x in np.ravel(points)]
+    den = max(d for _, d in ratios)
+    a = [n * (den // d) for n, d in ratios]
+    return [tuple(a[i : i + 3]) for i in range(0, len(a), 3)]
+
+
+def _sub(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def orient3d(a, b, c, d):
+    """Return sign(det(a-d, b-d, c-d)); supports broadcast batches."""
+    data = np.broadcast_arrays(*(np.asarray(x, dtype=float) for x in (a, b, c, d)))
+    if data[0].shape[-1:] != (3,) or not all(np.isfinite(p).all() for p in data):
+        raise ValueError("orient3d expects finite 3D points")
+    a, b, c, d = (p.reshape(-1, 3) for p in data)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        x, y, z = (p - d for p in (a, b, c))
+        u, v = y[:, [1, 2, 0]], z[:, [2, 0, 1]]
+        w, h = y[:, [2, 0, 1]], z[:, [1, 2, 0]]
+        p, q = u * v, w * h
+        det = (x * (p - q)).sum(axis=1)
+        bound = (abs(x) * (abs(p) + abs(q))).sum(axis=1)
+        safe = (
+            np.isfinite(bound) & (bound >= 1e-290) & (abs(det) > 16 * np.finfo(float).eps * bound)
+        )
+        tiny = np.any(
+            ((abs(p) < 1e-290) & (u != 0) & (v != 0)) | ((abs(q) < 1e-290) & (w != 0) & (h != 0)),
+            axis=1,
+        )
+    out = np.where(det > 0, 1, -1).astype(np.int8)
+    for i in np.flatnonzero(~safe | tiny):
+        s, t, u, v = _integer_points((a[i], b[i], c[i], d[i]))
+        value = _dot(_sub(s, v), _cross(_sub(t, v), _sub(u, v)))
+        out[i] = (value > 0) - (value < 0)
+    return out.reshape(data[0].shape[:-1])
+
+
+def _o2(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _overlap(a, b, c, d):
+    return all(
+        max(min(x, y), min(u, v)) <= min(max(x, y), max(u, v)) for x, y, u, v in zip(a, b, c, d)
+    )
+
+
+def _seg2(a, b, c, d):
+    return (
+        _overlap(a, b, c, d)
+        and _o2(a, b, c) * _o2(a, b, d) <= 0
+        and _o2(c, d, a) * _o2(c, d, b) <= 0
+    )
+
+
+def _project(points, normal):
+    k = max(range(3), key=lambda i: abs(normal[i]))
+    return [p[:k] + p[k + 1 :] for p in points]
+
+
+def _seg3(a, b, c, d):
+    if not _overlap(a, b, c, d):
+        return False
+    ab, cd, ac = _sub(b, a), _sub(d, c), _sub(c, a)
+    n = _cross(ab, cd)
+    if any(n):
+        return _dot(ac, n) == 0 and _seg2(*_project((a, b, c, d), n))
+    return not any(_cross(ac, ab)) and not any(_cross(ac, cd))
+
+
+def coplanar_intersection(edge, triangle):
+    """Test a coplanar segment against a triangle, including collinear triangles."""
+    p, q, a, b, c = _integer_points((*edge, *triangle))
+    normal = _cross(_sub(b, a), _sub(c, a))
+    if not any(normal):
+        return any(_seg3(p, q, x, y) for x, y in ((a, b), (b, c), (c, a)))
+    p, q, a, b, c = _project((p, q, a, b, c), normal)
+
+    def inside(t):
+        s = [_o2(a, b, t), _o2(b, c, t), _o2(c, a, t)]
+        return min(s) >= 0 or max(s) <= 0
+
+    return inside(p) or inside(q) or any(_seg2(p, q, x, y) for x, y in ((a, b), (b, c), (c, a)))
+
+
+def edge_triangle_intersection(edge, triangle):
+    """Return closed-set intersections for corresponding segment/triangle batches."""
+    e, t = np.asarray(edge, float), np.asarray(triangle, float)
+    shape = np.broadcast_shapes(e.shape[:-2], t.shape[:-2])
+    e = np.broadcast_to(e, (*shape, 2, 3)).reshape(-1, 2, 3)
+    t = np.broadcast_to(t, (*shape, 3, 3)).reshape(-1, 3, 3)
+    p, q = e.transpose(1, 0, 2)
+    a, b, c = t.transpose(1, 0, 2)
+    s, u = orient3d(a, b, c, p), orient3d(a, b, c, q)
+    both = (s == 0) & (u == 0)
+    hit = np.zeros(len(e), bool)
+    for i in np.flatnonzero(both):
+        hit[i] = coplanar_intersection(e[i], t[i])
+    mask = (s * u <= 0) & ~both
+    if mask.any():
+        p, q, a, b, c = (x[mask] for x in (p, q, a, b, c))
+        side = np.array([orient3d(p, q, a, b), orient3d(p, q, b, c), orient3d(p, q, c, a)])
+        hit[mask] = (side.min(0) >= 0) | (side.max(0) <= 0)
+    return hit.reshape(shape)
+
+
+def _candidates(a, e, b):
+    try:
+        import ipctk
+    except ImportError:
+        triangles = b.vertices[b.faces]
+        lo, hi = triangles.min(1), triangles.max(1)
+        order = np.argsort(lo[:, 0])
+        for i, seg in enumerate(a.vertices[e]):
+            lower, upper = seg.min(0), seg.max(0)
+            ix = order[: np.searchsorted(lo[order, 0], upper[0], side="right")]
+            ids = ix[((hi[ix] >= lower) & (lo[ix] <= upper)).all(1)]
+            if len(ids):
+                yield np.full(len(ids), i), ids
+    else:
+        tree = ipctk.LBVH()
+        tree.build(np.vstack((a.vertices, b.vertices)), e, b.faces + len(a.vertices))
+        pairs = tree.detect_edge_face_candidates()
+        for i in range(0, len(pairs), 8192):
+            chunk = pairs[i : i + 8192]
+            yield [c.edge_id for c in chunk], [c.face_id for c in chunk]
+
+
+def count_crossings(a: Mesh, b: Mesh) -> int:
+    """Count indexed edge/opposite-face pairs in both directions. Touch counts."""
+    if np.any(a.vertices.min(0) > b.vertices.max(0)) or np.any(
+        b.vertices.min(0) > a.vertices.max(0)
+    ):
+        return 0
+    total = 0
+    for source, target in ((a, b), (b, a)):
+        e = edges(source.faces)
+        for ei, fi in _candidates(source, e, target):
+            total += int(
+                edge_triangle_intersection(
+                    source.vertices[e[ei]], target.vertices[target.faces[fi]]
+                ).sum()
+            )
+    return total

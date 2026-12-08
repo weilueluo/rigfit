@@ -1,0 +1,6 @@
+rigfit
+Copyright 2026 rigfit contributors
+
+The winding number implementation uses the solid angle formula of
+Van Oosterom and Strackee (1983) and the dipole expansion of Barill et al.
+(2018). No third-party winding number runtime is required.

@@ -1,0 +1,147 @@
+"""Reusable closest-triangle, oriented distance and first-hit ray queries."""
+
+from dataclasses import dataclass
+from functools import cached_property
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from .topology import face_normals
+from .types import Mesh
+from .winding import FastWindingNumber
+
+__all__ = ["Closest", "Surface"]
+
+
+@dataclass(frozen=True, slots=True)
+class Closest:
+    points: np.ndarray
+    normals: np.ndarray
+    faces: np.ndarray
+    barycentric: np.ndarray
+
+
+def _dot(a, b):
+    return np.einsum("...i,...i->...", a, b)
+
+
+def _nearest(tri, q):
+    a, b, c = tri.transpose(1, 0, 2)
+    ab, ac, aq = b - a, c - a, q - a
+    normal = np.cross(ab, ac)
+    den = _dot(normal, normal)
+    v = _dot(np.cross(aq, ac), normal) / np.where(den, den, 1)
+    w = _dot(np.cross(ab, aq), normal) / np.where(den, den, 1)
+    bary = np.column_stack((1 - v - w, v, w))
+    best = np.where(
+        (den != 0) & (bary.min(1) >= 0),
+        np.linalg.norm(q - (a + v[:, None] * ab + w[:, None] * ac), axis=1),
+        np.inf,
+    )
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        d = tri[:, j] - tri[:, i]
+        dd = _dot(d, d)
+        t = np.clip(_dot(q - tri[:, i], d) / np.where(dd, dd, 1), 0, 1)
+        dist = np.linalg.norm(q - tri[:, i] - t[:, None] * d, axis=1)
+        keep = dist < best
+        bary[keep] = 0
+        bary[keep, i], bary[keep, j] = 1 - t[keep], t[keep]
+        best[keep] = dist[keep]
+    return best, bary
+
+
+class Surface:
+    """CPU Open3D scene, or an exact triangle shortlist when Open3D is absent."""
+
+    def __init__(self, mesh: Mesh, *, backend="auto"):
+        if not len(mesh.faces):
+            raise ValueError("surface needs triangles")
+        self.mesh = mesh
+        self.origin = (mesh.vertices.min(0) + mesh.vertices.max(0)) / 2
+        self.scale = mesh.extent or 1.0
+        self.xyz = (mesh.vertices - self.origin) / self.scale
+        self.tri = self.xyz[mesh.faces]
+        self.normals = face_normals(self.xyz, mesh.faces)
+        self.scene = None
+        if backend not in ("auto", "open3d", "scipy"):
+            raise ValueError(f"unknown surface backend: {backend}")
+        if backend != "scipy":
+            try:
+                import open3d as o3d
+            except ImportError:
+                if backend == "open3d":
+                    raise
+            else:
+                self.tensor = o3d.core.Tensor
+                self.scene = o3d.t.geometry.RaycastingScene(nthreads=1)
+                self.scene.add_triangles(
+                    self.tensor(self.xyz.astype("float32")),
+                    self.tensor(mesh.faces.astype("uint32")),
+                )
+
+    @cached_property
+    def winding(self):
+        return FastWindingNumber(self.mesh.vertices, self.mesh.faces)
+
+    @cached_property
+    def _index(self):
+        c = self.tri.mean(1)
+        return cKDTree(c), np.linalg.norm(self.tri - c[:, None], axis=2).max()
+
+    def closest(self, points) -> Closest:
+        q = (np.asarray(points, float).reshape(-1, 3) - self.origin) / self.scale
+        if not np.isfinite(q).all():
+            raise ValueError("nonfinite closest point query")
+        if self.scene is not None and len(q):
+            hit = self.scene.compute_closest_points(self.tensor(q.astype("float32")), nthreads=1)
+            ids = hit["primitive_ids"].numpy().astype(int)
+            uv = hit["primitive_uvs"].numpy().astype(float)
+            bary = np.column_stack((1 - uv.sum(1), uv))
+            if np.any(ids >= len(self.tri)) or not np.isfinite(bary).all():
+                ids, bary = self._scipy_closest(q)
+        else:
+            ids, bary = self._scipy_closest(q)
+        xyz = np.einsum("ni,nij->nj", bary, self.mesh.vertices[self.mesh.faces[ids]])
+        return Closest(xyz, self.normals[ids], ids, bary)
+
+    def _scipy_closest(self, q):
+        tree, radius = self._index
+        upper = tree.query(q)[0]
+        ids = np.empty(len(q), dtype=int)
+        bary = np.empty((len(q), 3))
+        for i, point in enumerate(q):
+            candidates = tree.query_ball_point(point, np.nextafter(upper[i] + radius, np.inf))
+            d, b = _nearest(self.tri[candidates], point)
+            k = d.argmin()
+            ids[i], bary[i] = candidates[k], b[k]
+        return ids, bary
+
+    def signed_distance(self, points, *, closest=None):
+        """Negative iff oriented winding exceeds 1/2, including nested shells."""
+        p = np.asarray(points, float).reshape(-1, 3)
+        hit = self.closest(p) if closest is None else closest
+        return np.linalg.norm(p - hit.points, axis=1) * np.where(self.winding(p) > 0.5, -1, 1)
+
+    def rays(self, origins, directions):
+        """Return first nonnegative ray parameters; misses have value +inf."""
+        o = (np.asarray(origins, float).reshape(-1, 3) - self.origin) / self.scale
+        d = np.broadcast_to(np.asarray(directions, float), o.shape)
+        if not np.isfinite(o).all() or not np.isfinite(d).all() or np.any(~d.any(1)):
+            raise ValueError("rays require finite origins and nonzero directions")
+        if self.scene is not None and len(o):
+            rays = self.tensor(np.column_stack((o, d)).astype("float32"))
+            return (
+                self.scene.cast_rays(rays, nthreads=1)["t_hit"].numpy().astype(float) * self.scale
+            )
+        a, b, c = self.tri.transpose(1, 0, 2)
+        ab, ac = b - a, c - a
+        out = np.full(len(o), np.inf)
+        for i, (p, r) in enumerate(zip(o, d)):
+            h = np.cross(r, ac)
+            det = _dot(ab, h)
+            den = np.where(det != 0, det, 1)
+            q = np.cross(p - a, ab)
+            u, v, t = _dot(p - a, h) / den, q @ r / den, _dot(ac, q) / den
+            ok = (det != 0) & (u >= 0) & (v >= 0) & (u + v <= 1) & (t >= 0)
+            out[i] = t[ok].min(initial=np.inf) * self.scale
+        return out
