@@ -22,7 +22,7 @@
       "properties": {
         "name": {"type": "string"},
         "projection": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/row"}},
-        "direction": {"$ref": "#/$defs/vector"},
+        "direction": {"$ref": "#/$defs/vector"}, "visible_only": {"type": "boolean"},
         "mask": {"type": "string"}, "foreground": {"type": "string"}, "image": {"type": "string"}
       }
     },

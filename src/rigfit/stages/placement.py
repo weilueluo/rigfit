@@ -62,8 +62,28 @@ def _encloses(part):
     return (
         part.enclose
         if part.enclose is not None
-        else part.mode in {"wrap", "tight", "tube", "tube_ik", "single_boot", "paired_rigid", "cap"}
+        else (
+            part.mode in {"wrap", "tight", "tube", "tube_ik", "single_boot", "paired_rigid", "cap"}
+            or bool(part.wall_pairs)
+            and part.mode == "rigid"
+        )
     )
+
+
+def _aperture(ctx, part, m, rotation):
+    if not _encloses(part):
+        return 0.0
+    t = ctx.target
+    axis = unit(t.axis) if t.joint is not None and t.axis.any() else ctx.up
+    u = unit(np.cross(axis, np.eye(3)[np.abs(axis).argmin()]))
+    radial = np.column_stack((u, np.cross(axis, u)))
+    inner = m.vertices[np.asarray(part.wall_pairs, int)[:, 1]] if part.wall_pairs else m.vertices
+    opening = np.ptp(inner @ rotation.T @ radial, axis=0)
+    diameter = np.ptp(t.points @ radial, axis=0)
+    valid = opening > m.extent * 1e-10
+    if not valid.any():
+        return 1.0
+    return max((diameter[valid] + 2 * ctx.config.gap_ratio * ctx.scale) / opening[valid])
 
 
 def _prior(ctx, part, m):
@@ -77,26 +97,21 @@ def _prior(ctx, part, m):
     if not wanted.any():
         wanted = ctx.forward
     r = _yaw(source, wanted, up)
-    local = v @ r.T
     pivot = (v.min(0) + v.max(0)) / 2
     center = target.center.copy()
     scale = 1.0
     if _encloses(part):
-        axis = unit(target.axis) if target.joint is not None and target.axis.any() else up
-        u = unit(np.cross(axis, np.eye(3)[np.abs(axis).argmin()]))
-        radial = np.column_stack((u, np.cross(axis, u)))
-        # When wall correspondence is given, measure the aperture on the inner wall.
-        inner = local[np.asarray(part.wall_pairs, int)[:, 1]] if part.wall_pairs else local
-        opening = np.ptp(inner @ radial, axis=0)
-        diameter = np.ptp(target.points @ radial, axis=0)
-        valid = opening > m.extent * 1e-10
-        if valid.any():
-            scale = max((diameter[valid] + 2 * ctx.config.gap_ratio * ctx.scale) / opening[valid])
+        scale = _aperture(ctx, part, m, r)
         if target.joint is None and part.anchor is None:
             center = (target.points.max(0) + target.points.min(0)) / 2
     elif part.anchor is None:
         # A seat rests on the outer support plane, not at an internal joint centre.
         height = np.max(target.points @ up) + ctx.config.gap_ratio * ctx.scale
+        for collider in ctx.colliders[1:]:
+            if collider.name in part.over:
+                origin = center + (np.max(collider.vertices @ up) - center @ up + ctx.scale) * up
+                distance = Surface(collider).rays(origin, -up)[0]
+                height = max(height, origin @ up - distance + ctx.config.gap_ratio * ctx.scale)
         center += up * (height - center @ up - np.min((v - pivot) @ r.T @ up))
     return _affine(r, scale, center, pivot), pivot, (scale if _encloses(part) else 0.0)
 
@@ -129,7 +144,63 @@ def _raster(v, f, view):
     return 1 - np.count_nonzero(pred & target) / max(1, np.count_nonzero(pred | target))
 
 
-def _register(ctx, m, prior, pivot, views, lower):
+class _Visible:
+    def __init__(self, ctx, view):
+        scale = min(1.0, 72 / max(view.mask.shape))
+        size = np.maximum(1, np.rint(np.array(view.mask.shape[::-1]) * scale).astype(int))
+        self.mask = np.asarray(
+            Image.fromarray(view.mask).resize(tuple(size), Image.Resampling.NEAREST)
+        )
+        self.mat = view.projection * scale
+        self.mat[:, 3] += (scale - 1) / 2
+        self.ray = view.direction
+        self.gap = ctx.scale * ctx.config.gap_ratio
+        y, x = np.indices(self.mask.shape)
+        pixel = np.column_stack((x.ravel(), y.ravel())) - self.mat[:, 3]
+        self.origins = pixel @ np.linalg.pinv(self.mat[:, :3]).T
+        self.origins += self.ray * (
+            min(np.min(m.vertices @ self.ray) for m in ctx.colliders) - 3 * ctx.scale
+        )
+        self.depth = np.minimum.reduce(
+            [Surface(m).rays(self.origins, self.ray) for m in ctx.colliders]
+        )
+
+    def score(self, surface, matrix):
+        xy = apply(matrix, surface.mesh.vertices) @ self.mat[:, :3].T + self.mat[:, 3]
+        lo = np.maximum(np.floor(xy.min(0)).astype(int) - 1, 0)
+        hi = np.minimum(np.ceil(xy.max(0)).astype(int) + 2, self.mask.shape[::-1])
+        if np.any(hi <= lo):
+            return 1.0
+        ids = (
+            np.arange(lo[1], hi[1])[:, None] * self.mask.shape[1] + np.arange(lo[0], hi[0])
+        ).ravel()
+        inverse = np.linalg.inv(matrix[:3, :3]).T
+        hit = surface.rays((self.origins[ids] - matrix[:3, 3]) @ inverse, self.ray @ inverse)
+        seen = np.isfinite(hit) & (hit <= self.depth[ids] + self.gap)
+        overlap = np.count_nonzero(seen & self.mask.ravel()[ids])
+        return 1 - overlap / max(1, int(self.mask.sum()) + int(seen.sum()) - overlap)
+
+
+def _scores(ctx, views):
+    observed = [_Visible(ctx, v) if v.visible_only else None for v in views]
+
+    def score(mesh, matrix, surface=None):
+        if surface is None and any(observed):
+            surface = Surface(mesh)
+        xyz = apply(matrix, mesh.vertices)
+        return float(
+            np.mean(
+                [
+                    (o.score(surface, matrix) if o else _raster(xyz, mesh.faces, v))
+                    for o, v in zip(observed, views)
+                ]
+            )
+        )
+
+    return score
+
+
+def _register(ctx, m, prior, pivot, views, lower, score):
     base = apply(prior, pivot)
     old_scale = np.cbrt(np.linalg.det(prior[:3, :3]))
     rotation = prior[:3, :3] / old_scale
@@ -139,9 +210,10 @@ def _register(ctx, m, prior, pivot, views, lower):
         yy, xx = np.where(v.mask)
         rect.append((np.array([xx.min(), yy.min()]), np.array([xx.max(), yy.max()])))
 
+    surface = Surface(m) if any(v.visible_only for v in views) else None
+
     def cost(mat):
-        xyz = apply(mat, m.vertices)
-        return np.mean([_raster(xyz, m.faces, v) for v in views])
+        return score(m, mat, surface)
 
     options = []
     for yaw in (0, np.pi / 2, np.pi, -np.pi / 2):
@@ -227,8 +299,59 @@ def _depth(ctx, m, mat, view):
     return mat, ambiguous, {"depth_shift_m": float(z * ctx.scale), "depth_minima": len(wells)}
 
 
+def _tube(ctx, part, fitted):
+    """Transport axial sections to a joint polyline using shortest-arc frame updates."""
+    chain = ctx.target.chain
+    if not chain or part.preplaced:
+        return fitted
+    sk = ctx.skeleton
+    heads = (ctx.palette @ np.linalg.inv(sk.inverse_bind_matrices))[:, :3, 3]
+    points = heads[list(chain)]
+    children = np.flatnonzero(sk.parents == chain[-1])
+    if len(children):
+        points = np.vstack((points, heads[children].mean(0)))
+    elif len(points) == 1 and sk.parents[chain[0]] >= 0:
+        points = np.vstack((points, points[0] + points[0] - heads[sk.parents[chain[0]]]))
+    if len(points) < 2:
+        return fitted
+    nonzero = np.linalg.norm(np.diff(points, axis=0), axis=1) > ctx.scale * 1e-10
+    points = points[np.r_[True, nonzero]]
+    if len(points) < 2:
+        return fitted
+    v = fitted.vertices
+    axis = np.linalg.svd(v - v.mean(0), full_matrices=False)[2][0]
+    if (points[-1] - points[0]) @ axis < 0:
+        axis = -axis
+    z = v @ axis
+    arc = np.r_[0.0, np.linalg.norm(np.diff(points, axis=0), axis=1).cumsum()]
+    s = (z - z.min()) / np.ptp(z) * arc[-1]
+    seg = np.clip(np.searchsorted(arc, s, side="right") - 1, 0, len(points) - 2)
+    tangents = unit(np.diff(points, axis=0))
+    centers = points[seg] + (s - arc[seg])[:, None] * tangents[seg]
+    offsets = v - v.mean(0)
+    offsets -= (offsets @ axis)[:, None] * axis
+    normal = unit(np.cross(axis, np.eye(3)[np.abs(axis).argmin()]))
+    base = np.column_stack((normal, np.cross(axis, normal), axis))
+    old = axis
+    rotations = []
+    for next_axis in tangents:
+        cross = np.cross(old, next_axis)
+        if np.linalg.norm(cross) > 1e-12:
+            normal = (
+                so3_exp(unit(cross) * np.arctan2(np.linalg.norm(cross), old @ next_axis)) @ normal
+            )
+        normal = unit(normal - next_axis * (normal @ next_axis))
+        rotations.append(np.column_stack((normal, np.cross(next_axis, normal), next_axis)) @ base.T)
+        old = next_axis
+    return fitted.with_vertices(
+        centers + np.einsum("nij,nj->ni", np.asarray(rotations)[seg], offsets)
+    )
+
+
 def _materialize(ctx, part, m, mat):
     fitted = transform_mesh(replace(m, skin=None), mat)
+    if part.mode in ("tube", "tube_ik", "chain"):
+        return _tube(ctx, part, fitted), ()
     if part.mode != "single_boot":
         return fitted, ()
     sk, t = ctx.skeleton, ctx.target
@@ -253,15 +376,19 @@ class P0:
     def place(self, ctx, part, mesh, observations):
         if not len(mesh.faces) or not mesh.extent:
             raise ValueError("placement requires a nonzero triangle mesh")
+        if part.preplaced:
+            out, instances = _materialize(ctx, part, mesh, np.eye(4))
+            return PlacementResult(
+                out, np.eye(4), instances=instances, diagnostics={"preplaced": True}
+            )
         mat, pivot, lower = _prior(ctx, part, mesh)
         details = {"minimum_scale": float(lower)}
-        if part.preplaced:
-            mat = np.eye(4)
-        elif self.view_count:
+        if self.view_count:
             views = select_views(observations.views, self.view_count)
             details.update(views=[v.name for v in views], gates=dict(observations.diagnostics))
             if len(views) < self.view_count or (
-                len(views) > 1 and abs(views[0].direction @ views[1].direction) > 0.95
+                len(views) > 1
+                and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15))
             ):
                 return PlacementResult(
                     None,
@@ -269,7 +396,13 @@ class P0:
                     "needs_hint",
                     diagnostics={**details, "reason": "insufficient independent calibrated views"},
                 )
-            mat, loss = _register(ctx, mesh, mat, pivot, views, lower)
+            score = _scores(ctx, views)
+            mat, loss = _register(ctx, mesh, mat, pivot, views, lower, score)
+            scale = np.cbrt(np.linalg.det(mat[:3, :3]))
+            floor = _aperture(ctx, part, mesh, mat[:3, :3] / scale)
+            details["minimum_scale"] = float(floor)
+            if scale < floor:
+                mat = _affine(mat[:3, :3] / scale, floor, apply(mat, pivot), pivot)
             details["silhouette_loss"] = loss
             if self.view_count == 1:
                 mat, ambiguous, depth = _depth(ctx, mesh, mat, views[0])
@@ -281,14 +414,18 @@ class P0:
                         "needs_hint",
                         diagnostics={**details, "reason": "ambiguous depth"},
                     )
-            if loss > 0.40:
+        out, instances = _materialize(ctx, part, mesh, mat)
+        if self.view_count:
+            v = out.vertices[: len(mesh.vertices)]
+            final = score(mesh.with_vertices(v), np.eye(4))
+            details["silhouette_loss"] = final
+            if final > 0.40:
                 return PlacementResult(
                     None,
                     None,
                     "needs_hint",
-                    diagnostics={**details, "reason": "poor silhouette fit"},
+                    diagnostics={**details, "reason": "seating conflicts with observed silhouette"},
                 )
-        out, instances = _materialize(ctx, part, mesh, mat)
         return PlacementResult(out, mat, instances=instances, diagnostics=details)
 
 

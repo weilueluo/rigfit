@@ -28,6 +28,7 @@ class HumanoidPreset(BasePreset):
                 f"{ue}_{short}",
                 f"J_Bip_{short.upper()}_{vrm}",
                 f"{short}_{smpl}",
+                f"{side}_{smpl}",
                 f"{role}.{short}",
                 f"{side}{vrm}",
             )
@@ -39,3 +40,10 @@ class HumanoidPreset(BasePreset):
         "right_ankle": "right_foot",
     }
     opposites = {"left_foot": "right_foot", "right_foot": "left_foot"}
+    static_regions = {
+        "head": (("height", 0.85, 1.0),),
+        "chest": (("height", 0.55, 0.8),),
+        "hips": (("height", 0.4, 0.6),),
+        "left_foot": (("height", 0.0, 0.15), ("side", 0.5, 1.0)),
+        "right_foot": (("height", 0.0, 0.15), ("side", 0.0, 0.5)),
+    }

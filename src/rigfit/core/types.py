@@ -108,6 +108,18 @@ class Material:
     definition: Mapping[str, Any] = field(default_factory=dict)
     textures: tuple[Texture, ...] = ()
 
+    @property
+    def opaque(self) -> bool:
+        extensions = self.definition.get("extensions", {})
+        transmission = {"KHR_materials_transmission", "KHR_materials_diffuse_transmission"}
+        return self.definition.get(
+            "alphaMode", "OPAQUE"
+        ) == "OPAQUE" and not transmission.intersection(extensions)
+
+    @property
+    def double_sided(self) -> bool:
+        return bool(self.definition.get("doubleSided", False))
+
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Mesh:
@@ -283,6 +295,7 @@ class View:
     foreground: NDArray | None = None
     image: NDArray | None = None
     direction: NDArray | None = None
+    visible_only: bool = False
 
     def __post_init__(self):
         p = _array(self.projection, float)
@@ -302,6 +315,18 @@ class View:
             value = getattr(self, key)
             if value is not None:
                 object.__setattr__(self, key, _array(value, None if key == "image" else bool))
+        sizes = set()
+        for m in (self.mask, self.foreground):
+            if m is not None:
+                if m.ndim != 2 or not all(m.shape):
+                    raise ValueError("mask and foreground must be nonempty pixel planes")
+                sizes.add(m.shape)
+        if self.image is not None:
+            if self.image.ndim != 3 or self.image.shape[2] not in (3, 4):
+                raise ValueError("expected an RGB or RGBA image")
+            sizes.add(self.image.shape[:2])
+        if len(sizes) > 1:
+            raise ValueError("observation arrays must share pixel coordinates")
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -326,6 +351,15 @@ class PartSpec:
             raise ValueError("part needs a name other than 'base'")
         for key in ("bone_chain", "over", "wall_pairs", "views"):
             object.__setattr__(self, key, tuple(getattr(self, key)))
+        if len(self.views) > 4 or len({v.name for v in self.views}) != len(self.views):
+            raise ValueError("expected at most four distinctly named views")
+        if self.wall_pairs:
+            ids = _indices(
+                self.wall_pairs, 2, len(self.mesh.vertices) if isinstance(self.mesh, Mesh) else None
+            )
+            if np.any(ids[:, 0] == ids[:, 1]) or len(np.unique(ids[:, 1])) != len(ids):
+                raise ValueError("wall pairs require distinct inner vertices and nonself pairs")
+            object.__setattr__(self, "wall_pairs", tuple(map(tuple, ids.tolist())))
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -341,6 +375,9 @@ class AssemblySpec:
         object.__setattr__(self, "parts", tuple(self.parts))
         if len({p.name for p in self.parts}) != len(self.parts):
             raise ValueError("duplicate part name")
+        object.__setattr__(
+            self, "sockets", MappingProxyType({k: tuple(v) for k, v in self.sockets.items()})
+        )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -377,6 +414,9 @@ class FitConfig:
                 )
         if self.contact_iterations < 1 or self.influences not in (4, 8):
             raise ValueError("expected positive iteration count and four or eight influences")
+        if self.fit_pose is not None:
+            object.__setattr__(self, "fit_pose", _affines(self.fit_pose))
+        object.__setattr__(self, "poses", tuple(_affines(p) for p in self.poses))
 
 
 @dataclass(frozen=True, slots=True, eq=False)

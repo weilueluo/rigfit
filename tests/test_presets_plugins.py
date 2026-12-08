@@ -1,3 +1,4 @@
+from dataclasses import replace
 from importlib.metadata import entry_points
 
 import numpy as np
@@ -23,6 +24,17 @@ def test_aliases_and_sockets(humanoid, quadruped, box):
     np.testing.assert_array_equal(t.center, [1, 2, 3])
 
 
+def test_smpl_ankle_role_preserves_opposite_joint_spelling(humanoid, box):
+    sk = replace(
+        humanoid.skeleton, names=("pelvis", "left_foot", "right_foot", "left_ankle", "right_ankle")
+    )
+    part = PartSpec("shell", box(), mode="single_boot", bone="left_ankle")
+    target = HumanoidPreset().target(
+        AssemblySpec(humanoid, (part,)), part, humanoid.meshes[0], sk, sk.palette()
+    )
+    assert (target.joint, target.mirror_joint) == (3, 4)
+
+
 def test_registry_scope_and_entry_points():
     r = Registry()
     custom = GenericPreset()
@@ -34,3 +46,6 @@ def test_registry_scope_and_entry_points():
         assert entry_points(group="rigfit." + group)
     with pytest.raises(TypeError):
         r.resolve("presets", object())
+    for group in r.groups:
+        for name in Registry().names(group):
+            assert r.resolve(group, name) is not None

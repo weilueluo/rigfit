@@ -61,7 +61,7 @@ def gate(mask, foreground, roi):
         else "whole foreground"
         if ratio > 0.70
         else "insufficient ROI overlap"
-        if overlap < 0.24 or accepted.sum() < max(3, 0.0001 * fg.sum())
+        if overlap < 0.24 or accepted.sum() < max(12, 0.0001 * fg.sum())
         else None
     )
     return (np.zeros_like(m) if reason else accepted), {
@@ -132,7 +132,10 @@ class GroundingDinoBoxes:
     """Adapter for RGB + token ONNX exports returning logits and normalized cxcywh boxes."""
 
     def __init__(self, path, tokenizer, size=800, threshold=0.35):
-        from tokenizers import Tokenizer
+        try:
+            from tokenizers import Tokenizer
+        except ImportError as exc:
+            raise PluginUnavailable("grounding tokenization requires rigfit[vision]") from exc
 
         self.session = _session(path)
         self.tokenizer = Tokenizer.from_file(str(tokenizer))
@@ -176,7 +179,21 @@ class Sam3Masks:
 
 
 class LocalModelVision:
-    def __init__(self, matting=None, segmenter=None):
+    def __init__(
+        self,
+        matting=None,
+        segmenter=None,
+        *,
+        matting_model=None,
+        detector_model=None,
+        tokenizer=None,
+    ):
+        if matting_model is not None:
+            matting = BiRefNetMatting(matting_model)
+        if detector_model is not None:
+            if tokenizer is None:
+                raise ValueError("detector_model requires a local tokenizer JSON")
+            segmenter = GroundingDinoBoxes(detector_model, tokenizer)
         self.matting, self.segmenter = matting, segmenter
 
     def observe(self, context, part):
@@ -189,7 +206,7 @@ class LocalModelVision:
             if v.image is not None:
                 fg = self.matting(v.image)
                 mask = self.segmenter(v.image, part.region or part.mode)
-                views.append(replace(v, mask=mask, foreground=fg))
+                views.append(replace(v, mask=mask, foreground=fg, visible_only=True))
             else:
                 views.append(v)
         return PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
