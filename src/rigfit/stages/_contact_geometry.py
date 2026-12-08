@@ -35,7 +35,7 @@ def contact_sample(surface, p):
 
 
 class Field:
-    def __init__(self, obstacles, target, over=(), prepared=None):
+    def __init__(self, obstacles, target, over=(), prepared=None, gap=0.0):
         entries = (
             [(Surface(m), edges(m.faces)) for m in obstacles] if prepared is None else prepared
         )
@@ -43,6 +43,7 @@ class Field:
         self.bounds = [s.bounds for s in self.surfaces]
         self.center = target.center
         self.axis = unit(target.axis)
+        self.gap = gap
         self.over = [i for i, m in enumerate(obstacles) if i and m.name in over]
 
     def count(self, mesh):
@@ -74,11 +75,37 @@ class Field:
         """A declared outer layer must not settle into the void *under* a thin lining."""
         return self.order(x, *self.sample(x))
 
+    def max_violation(self, x, e, f, gap):
+        """Maximum vertex, edge-midpoint and barycenter deficit, without sampling clear stencils."""
+        sd = self.ordered_sample(x)[0]
+        minimum = min(gap, sd.min())
+        # Account for the native zero-distance band at *both* ends of a bound.
+        eps = 16 * np.finfo(np.float32).eps * max(s.scale for s in self.surfaces)
+        closed = all(s.is_watertight for s in self.surfaces)
+        for cells in (e, f):
+            for start in range(0, len(cells), 65536):
+                ids = cells[start : start + 65536]
+                vertices = x[ids]
+                center = vertices.mean(1)
+                keep = np.ones(len(ids), bool)
+                if closed:
+                    radius = np.linalg.norm(vertices - center[:, None], axis=2)
+                    keep = np.max(sd[ids] - radius, axis=1) < minimum + eps
+                    # Ordering a thin sheet is local and not a Lipschitz SDF.
+                    reach = 3 * self.gap
+                    if minimum >= -reach:
+                        for k in self.over:
+                            lo, hi = self.bounds[k]
+                            keep |= ((center >= lo - reach) & (center <= hi + reach)).all(1)
+                if keep.any():
+                    minimum = min(minimum, self.ordered_sample(center[keep])[0].min())
+        return float(gap - minimum)
+
     def order(self, x, sd, normal):
         if not self.over or not len(x):
             return sd, normal
         base = self.surfaces[0]
-        reach = 0.06 * base.scale
+        reach = 3 * self.gap
         for i in self.over:
             low, high = self.bounds[i]
             ix = np.flatnonzero(((x >= low - reach) & (x <= high + reach)).all(1))
@@ -120,20 +147,7 @@ class Field:
             distance = t + gap / np.maximum(cosine, 0.25)
             good = (cosine > 0) & (distance < 2.2 * length[ids])
             move[ids[good]] = radial[ids[good]] * distance[good, None]
-        if len(self.surfaces) == 1:
-            return move
-        guide = base.closest(p).normals
-        reach = np.maximum(0.04 * base.scale, 2 * (gap + length))
-        origin = p + reach[:, None] * guide
-        height = np.zeros(len(p))
-        valid = guide.any(1)
-        for surface in self.surfaces[1:]:
-            t, faces = surface.raycast(origin[valid], -guide[valid])
-            front = np.einsum("ni,ni->n", surface.normals[faces], guide[valid]) > 0
-            h = np.where(front, reach[valid] - t + gap, 0)
-            height[valid] = np.maximum(height[valid], h)
-        use = (height >= 0.9 * length) & (height > 0)
-        return np.where(use[:, None], height[:, None] * guide, move)
+        return move
 
     def audit(self, x, faces, e, active=None):
         """Count exact pairs both ways; group intersections by moving material simplex."""
@@ -156,12 +170,13 @@ class Field:
                     groups.append(fi if reverse else ei)
                 if not groups:
                     continue
-                ids, inv, multiplicity = np.unique(
-                    np.concatenate(groups), return_inverse=True, return_counts=True
+                group, hit = np.concatenate(groups), np.concatenate(hits)
+                # Native broad phases need not enumerate witnesses in the same order.
+                order = np.lexsort((*hit.T, group))
+                ids, first, multiplicity = np.unique(
+                    group[order], return_index=True, return_counts=True
                 )
-                pos = np.column_stack(
-                    [np.bincount(inv, a) / multiplicity for a in np.concatenate(hits).T]
-                )
+                pos = np.add.reduceat(hit[order], first, axis=0) / multiplicity[:, None]
                 nodes = ff[ids] if reverse else ef[ids][:, [0, 1, 1]]
                 stencils.append(nodes)
                 positions.append(pos)

@@ -10,12 +10,13 @@ from scipy.spatial import cKDTree
 
 from rigfit.core.bvh import Surface
 from rigfit.core.topology import edges, graph, unit, vertex_normals, weld, welded_surface
-from rigfit.core.transforms import so3_exp, so3_log
+from rigfit.core.transforms import so3_exp
 from rigfit.core.types import ContactReport
 
 from ._contact_geometry import Field, carrier, lift, signed_at, wall_pairs
 from ._contact_proxy import proxy
-from ._contact_support import RigidManifold, rigid_probes, warm_start
+from ._contact_rigid import fit_rigid
+from ._contact_support import strain_guard, warm_start
 from .contact import S2, _rotations
 
 __all__ = ["S5"]
@@ -50,7 +51,7 @@ class _Samples:
     def query(self, field, x, gap, dual=None, active=None):
         selected = np.ones(len(x), bool) if active is None else active
         rows = np.flatnonzero(selected)
-        sd, normal = field.sample(x[rows])
+        sd, normal = field.ordered_sample(x[rows])
         need = np.full(len(self.ids), -np.inf)
         n = np.zeros((len(need), 3))
         need[rows], n[rows] = gap[rows] - sd, normal
@@ -72,159 +73,9 @@ class _Samples:
         )
         keep = upper > -(dual[ix] if dual is not None else 0)
         ix = ix[keep]
-        sd, n[ix] = field.sample(centers[keep])
+        sd, n[ix] = field.ordered_sample(centers[keep])
         need[ix] = g[ix] - sd
         return need, n
-
-
-def _rigid_loss(need):
-    p = np.maximum(need, 0) ** 2
-    k = max(1, p.shape[-1] // 16)
-    return (
-        np.partition(p, -k, axis=-1)[..., -k:].mean(axis=-1)
-        + 2 * p.mean(axis=-1)
-        + 0.1 * p.max(axis=-1)
-        + 0.025 * np.maximum(0.0, -need.max(axis=-1)) ** 2
-    )
-
-
-def _rigid_seed(field, rest, pivot, gap, scale, limit, fixed, preferred):
-    """Probe a bounded trust region before linearizing a nonconvex signed-distance field."""
-    p = _subset(rest, 192) - pivot
-    basis = np.linalg.svd(p, full_matrices=False)[2]
-    directions = np.vstack((basis, -basis, np.eye(3), -np.eye(3), unit(preferred)))
-    poses = [(np.zeros(3), np.zeros(3), s) for s in (1.0, 1.15, 1.35, 0.88)]
-    if not fixed:
-        poses += [
-            (frac * limit * d, np.zeros(3), s)
-            for d in directions
-            for frac in (0.5, 1.0)
-            for s in (1.0, 1.2)
-        ]
-    poses += [(np.zeros(3), a * d, 1.0) for d in basis for a in (-np.pi / 12, np.pi / 12)]
-    q = np.vstack([pivot + t + s * (p @ so3_exp(r).T) for t, r, s in poses])
-    sd, _ = field.ordered_sample(q)
-    cost = _rigid_loss((gap - sd.reshape(len(poses), -1)) / scale)
-    cost += [1e-5 * ((t / scale) @ (t / scale) + r @ r + np.log(s) ** 2) for t, r, s in poses]
-    return [poses[i] for i in np.argsort(cost)[:3]]
-
-
-def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferred):
-    e = edges(faces)
-    manifold = RigidManifold(field, rest, faces, pivot, gap)
-    limit = max(0.10 * scale, 2.5 * max(0.0, -field.sample(rest)[0].min()))
-    angles, shift, size = np.zeros(3), np.zeros(3), 1.0
-    witness_weight = 0.0
-
-    def transformed(p):
-        return pivot + shift + size * ((p - pivot) @ so3_exp(angles).T)
-
-    def evaluate():
-        q, need, normal, hits = manifold.query(so3_exp(angles), shift, size)
-        need /= scale
-        # Witness rows have variable multiplicity. Score vertex clearance
-        # independently so that adding intersections cannot dilute a deep residual.
-        energy = _rigid_loss(need[: len(rest)]) + witness_weight * hits
-        if len(need) > len(rest):
-            energy += _rigid_loss(need[len(rest) :])
-        energy += 1e-6 * ((shift / scale) @ (shift / scale) + angles @ angles + np.log(size) ** 2)
-        return energy, need, normal, (q - pivot - shift) / scale, hits
-
-    state = evaluate()
-    initial = state[-1]
-    witness_weight = state[0] / max(1.0, initial, np.sqrt(len(faces)))
-    state = (state[0] + witness_weight * initial, *state[1:])
-    if state[1].max() > gap / scale or initial:
-        options = [(state, shift, angles, size)]
-        seed = np.vstack((_subset(rest, 768), _subset(pivot + scale * state[3][len(rest) :], 384)))
-        shift, angles, size = _rigid_seed(field, seed, pivot, gap, scale, limit, fixed, preferred)[
-            0
-        ]
-        if shift.any() or angles.any() or size != 1:
-            options.append((evaluate(), shift, angles, size))
-        state, shift, angles, size = min(options, key=lambda a: a[0][0])
-    step, damping = 0, 1.0
-    for step in range(1, max(12, 2 * iterations) + 1):
-        energy, need, n, lever, hits = state
-        active = need > 0
-        if not active.any():
-            if -need.max() < 1e-6 and not hits:
-                break
-            active = need >= need.max() - 0.1 * abs(need.max())
-        h, d = n[active], lever[active]
-        jac = np.column_stack((h, np.cross(d, h), np.sum(d * h, axis=1)))
-        if fixed:
-            jac[:, :3] = 0
-        wt = np.maximum(0.1, np.abs(need[active]) / max(np.max(np.abs(need[active])), 1e-30)) ** 2
-        wt /= wt.sum()
-        reg = np.array([1e-6] * 3 + [5e-6] * 3 + [1e-5])
-        jtw = jac.T * wt
-        params = np.r_[shift / scale, angles, np.log(size)]
-        change = np.linalg.solve(jtw @ jac + np.diag(reg), jtw @ need[active] - reg * params)
-        old_t, old_r, old_s = shift, angles, size
-        shift = _limited(old_t + damping * scale * change[:3], limit)
-        angles = _limited(so3_log(so3_exp(damping * change[3:6]) @ so3_exp(old_r)), np.pi / 12)
-        size = np.clip(old_s * np.exp(np.clip(damping * change[6], -1, 1)), 0.88, 1.35)
-        if (
-            max(
-                np.linalg.norm(shift - old_t) / scale,
-                np.linalg.norm(angles - old_r),
-                abs(size - old_s),
-            )
-            < 1e-7
-        ):
-            break
-        trial = evaluate()
-        if trial[0] < energy:
-            state = trial
-            damping = min(1.0, 2 * damping)
-        else:
-            shift, angles, size = old_t, old_r, old_s
-            damping *= 0.5
-            if damping < 0.1:
-                break
-    out = transformed(rest)
-    if initial or state[1].max() > 1e-6:
-        probes = rigid_probes(
-            field,
-            out,
-            e,
-            faces,
-            pivot,
-            shift,
-            size,
-            gap,
-            limit,
-            preferred,
-            fixed,
-            (pivot + shift + scale * state[3], scale * state[1], state[2], state[-1]),
-        )
-        if probes is not None:
-            options, needs = probes
-            cost = _rigid_loss(needs / scale) + [
-                1e-5 * ((t / scale) @ (t / scale) + np.log(s) ** 2) for t, s in options
-            ]
-            old_t, old_s = shift, size
-            shift, size = options[np.argmin(cost)]
-            if np.any(shift != old_t) or size != old_s:
-                trial = evaluate()
-                if trial[0] < state[0]:
-                    out, state = transformed(rest), trial
-                else:
-                    shift, size = old_t, old_s
-    return (
-        out,
-        step,
-        {
-            "initial_crossings": initial,
-            "similarity_scale": float(size),
-            "translation_m": shift.tolist(),
-            "rotation_deg": float(np.rad2deg(np.linalg.norm(angles))),
-            "rotation_vector": angles.tolist(),
-            "translation_limit_m": limit,
-            "objective": float(state[0]),
-        },
-    )
 
 
 def _strain_limit(rest, x, e, repeats=2):
@@ -249,8 +100,7 @@ def _strain_limit(rest, x, e, repeats=2):
 
 
 def _elastic(field, rest, f, gap, iterations, tolerance):
-    anchor_pose = warm_start(field, rest, f, gap)
-    x = anchor_pose.copy()
+    x = warm_start(field, rest, f, gap)
     samples = _Samples(x, f)
     e = samples.e
     a, b = e.T
@@ -265,11 +115,15 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
     )
     degree = np.asarray(adj.sum(1)).ravel()
     lap = sparse.diags(degree) - adj
+    local_length = np.bincount(e.ravel(), np.repeat(length, 2), minlength=len(x)) / np.maximum(
+        1, np.bincount(e.ravel(), minlength=len(x))
+    )
+    trust = np.maximum(1.5 * local_length, gap + 0.5 * depth)[:, None]
     dual = np.zeros(len(samples.ids))
     rho = 4.0
     for step in range(iterations):
         need, normal = samples.query(field, x, gap, dual)
-        if need.max() <= tolerance:
+        if need.max() <= tolerance and (step or np.array_equal(x, rest)):
             return x, step
         active = need + dual > 0
         p = samples.matrix[active]
@@ -284,14 +138,15 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
         )
         adapt = (band[a] | band[b]) * 0.5 * (np.clip(ratio, 0.85, 1.25) - 1)
         d = rotated * (stiffness * (1 + adapt))[:, None]
-        rhs = anchor[:, None] * anchor_pose
+        rhs = anchor[:, None] * rest
         np.add.at(rhs, a, d)
         np.add.at(rhs, b, -d)
         q = p @ x
         push = (need[active] + dual[active])[:, None] * normal[active]
         rhs += rho * (p.T @ (q + field.support(q, push, gap.min())))
         lhs = lap + sparse.diags(anchor) + rho * (p.T @ p)
-        x = _strain_limit(rest, spsolve(lhs.tocsc(), rhs), e)
+        trial = spsolve(lhs.tocsc(), rhs)
+        x = _strain_limit(rest, x + _limited(trial - x, trust), e, repeats=4)
         next_rho = min(64.0, 1.3 * rho)
         dual = (rho / next_rho) * np.maximum(0, dual + need)
         rho = next_rho
@@ -440,7 +295,9 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
             a, b = walls.T
             inner = np.linalg.norm(move[b], axis=1) > np.linalg.norm(move[a], axis=1)
             outer[mapping[a[inner]]] = x[a[inner]] + move[b[inner]]
-            _restore_walls(new, outer, cr, cf, mapping, off)
+            _restore_walls(new, strain_guard(cr, outer, edges(cf)), cr, cf, mapping, off)
+        else:
+            new = strain_guard(rest, new, samples.e)
         active = np.any(new != x, axis=1)
         active |= (adj @ active.astype(float)) > 0
         x = new
@@ -476,15 +333,18 @@ class S5:
                 obstacle = welded_surface(m)
                 current[m] = (Surface(obstacle), edges(obstacle.faces))
         self._previous = current
-        field = Field(
-            ctx.colliders, ctx.target, part.over, tuple(current[m] for m in ctx.colliders)
-        )
         gap = ctx.scale * ctx.config.gap_ratio
+        field = Field(
+            ctx.colliders, ctx.target, part.over, tuple(current[m] for m in ctx.colliders), gap
+        )
         tol = max(1e-6 * ctx.scale, np.finfo(float).tiny)
         x = w.vertices.copy()
         n_iter = ctx.config.contact_iterations
         info = {"solver": "S5", "rigid": rigid, "ccd_tests": 0, "ccd_hits": 0, "polish_sweeps": 0}
+        rigid_frames = None
         if rigid:
+            if "NORMAL" in mesh.attributes or "TANGENT" in mesh.attributes:
+                rigid_frames = np.repeat(np.eye(3)[None], len(x), axis=0)
             labels = np.zeros(len(x), int)
             if placement.vertex_joints is not None:
                 labels = placement.vertex_joints[w.first]
@@ -501,19 +361,22 @@ class S5:
                 if not len(f):
                     continue
                 pivot = ctx.target.center if part.mode in ("hinge", "socket") else x[ids].mean(0)
-                x[ids], used, report = _rigid_fit(
+                x[ids], used, report = fit_rigid(
                     field,
                     x[ids],
                     np.searchsorted(ids, f),
                     pivot,
                     gap,
-                    ctx.scale,
                     n_iter,
                     part.mode in ("hinge", "socket"),
-                    pivot - ctx.target.center,
+                    part.mode == "single_boot"
+                    or part.enclose is True
+                    or placement.diagnostics.get("minimum_scale", 0) > 0,
                 )
                 steps = max(steps, used)
                 info["instances"].append(report)
+                if rigid_frames is not None:
+                    rigid_frames[ids] = so3_exp(report["rotation_vector"])
             info["initial_crossings"] = sum(i["initial_crossings"] for i in info["instances"])
         else:
             pairs = wall_pairs(w, part.wall_pairs)
@@ -525,7 +388,10 @@ class S5:
             e = edges(w.faces)
             info["initial_crossings"] = field.audit(x, w.faces, e)[0]
             y, steps = _elastic(field, pv, pf, pg + gap, n_iter, tol)
+            y = strain_guard(pv, y, edges(pf))
             outer = lift(pv, y, pf, cr, owner) if coarse else y
+            if coarse:
+                outer = strain_guard(cr, outer, edges(cf))
             off = w.vertices - cr[mapping]
             rep = (
                 np.arange(len(cr))
@@ -539,12 +405,11 @@ class S5:
             x = _polish(
                 field, w.vertices, x, w.faces, gap, pairs, (cr, cf, mapping, off, rep), tol, info
             )
-        samples = _Samples(x, w.faces)
-        need, _ = samples.query(field, x, np.full(len(x), gap))
-        violation = max(0.0, float(need.max()))
+        e = edges(w.faces)
+        violation = field.max_violation(x, e, w.faces, gap)
         attrs = dict(mesh.attributes)
         if "NORMAL" in attrs or "TANGENT" in attrs:
-            frame = _rotations(w.vertices, x, samples.e)[w.inverse]
+            frame = (rigid_frames if rigid else _rotations(w.vertices, x, e))[w.inverse]
             for key in ("NORMAL", "TANGENT"):
                 if key in attrs:
                     old = attrs[key]
