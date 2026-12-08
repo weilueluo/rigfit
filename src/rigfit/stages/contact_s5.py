@@ -8,13 +8,14 @@ from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import spsolve
 from scipy.spatial import cKDTree
 
+from rigfit.core.bvh import Surface
 from rigfit.core.topology import edges, graph, unit, vertex_normals, weld, welded_surface
 from rigfit.core.transforms import so3_exp, so3_log
 from rigfit.core.types import ContactReport
 
 from ._contact_geometry import Field, carrier, lift, signed_at, wall_pairs
 from ._contact_proxy import proxy
-from ._contact_support import rigid_probes, warm_start
+from ._contact_support import RigidManifold, rigid_probes, warm_start
 from .contact import S2, _rotations
 
 __all__ = ["S5"]
@@ -92,7 +93,7 @@ def _rigid_seed(field, rest, pivot, gap, scale, limit, fixed, preferred):
     p = _subset(rest, 192) - pivot
     basis = np.linalg.svd(p, full_matrices=False)[2]
     directions = np.vstack((basis, -basis, np.eye(3), -np.eye(3), unit(preferred)))
-    poses = [(np.zeros(3), np.zeros(3), s) for s in (1.0, 1.12, 1.25, 0.95)]
+    poses = [(np.zeros(3), np.zeros(3), s) for s in (1.0, 1.15, 1.35, 0.88)]
     if not fixed:
         poses += [
             (frac * limit * d, np.zeros(3), s)
@@ -110,65 +111,74 @@ def _rigid_seed(field, rest, pivot, gap, scale, limit, fixed, preferred):
 
 def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferred):
     e = edges(faces)
-    sample = np.vstack(
-        (_subset(rest, 1024), rest[_subset(e, 768)].mean(1), rest[_subset(faces, 768)].mean(1))
-    )
-    limit = max(0.06 * scale, 2.2 * max(0.0, -field.sample(rest)[0].min()))
+    manifold = RigidManifold(field, rest, faces, pivot, gap)
+    limit = max(0.10 * scale, 2.5 * max(0.0, -field.sample(rest)[0].min()))
     angles, shift, size = np.zeros(3), np.zeros(3), 1.0
     initial, nodes, xyz, _ = field.audit(rest, faces, e)
-    if initial:
-        sample = np.vstack((sample, _subset(xyz, 1024), _subset(rest[np.unique(nodes)], 512)))
 
     def transformed(p):
         return pivot + shift + size * ((p - pivot) @ so3_exp(angles).T)
 
     def evaluate():
-        q = transformed(sample)
-        sd, normal = field.ordered_sample(q)
-        need = (gap - sd) / scale
-        energy = _rigid_loss(need) + 1e-5 * (
+        q, need, normal, hits = manifold.query(so3_exp(angles), shift, size)
+        need /= scale
+        energy = _rigid_loss(need) + 1e-6 * (
             (shift / scale) @ (shift / scale) + angles @ angles + np.log(size) ** 2
         )
-        return energy, need, normal, (q - pivot - shift) / scale
+        return energy, need, normal, (q - pivot - shift) / scale, hits
 
     state = evaluate()
     if state[1].max() > gap / scale or initial:
         options = [(state, shift, angles, size)]
-        for shift, angles, size in _rigid_seed(
-            field, sample, pivot, gap, scale, limit, fixed, preferred
-        ):
+        seed = np.vstack(
+            (_subset(rest, 768), _subset(xyz, 384), _subset(rest[np.unique(nodes)], 192))
+        )
+        shift, angles, size = _rigid_seed(field, seed, pivot, gap, scale, limit, fixed, preferred)[
+            0
+        ]
+        if shift.any() or angles.any() or size != 1:
             options.append((evaluate(), shift, angles, size))
         state, shift, angles, size = min(options, key=lambda a: a[0][0])
-    step = 0
-    for step in range(1, iterations + 1):
-        energy, need, n, lever = state
+    step, damping = 0, 1.0
+    for step in range(1, max(12, 2 * iterations) + 1):
+        energy, need, n, lever, hits = state
         active = need > 0
         if not active.any():
-            if -need.max() < 1e-6:
+            if -need.max() < 1e-6 and not hits:
                 break
             active = need >= need.max() - 0.1 * abs(need.max())
         h, d = n[active], lever[active]
         jac = np.column_stack((h, np.cross(d, h), np.sum(d * h, axis=1)))
         if fixed:
             jac[:, :3] = 0
-        wt = np.maximum(0.1, np.abs(need[active]) / np.max(np.abs(need[active]))) ** 2
+        wt = np.maximum(0.1, np.abs(need[active]) / max(np.max(np.abs(need[active])), 1e-30)) ** 2
         wt /= wt.sum()
-        reg = np.array([1e-5] * 3 + [5e-5] * 3 + [1e-4])
+        reg = np.array([1e-6] * 3 + [5e-6] * 3 + [1e-5])
         jtw = jac.T * wt
         params = np.r_[shift / scale, angles, np.log(size)]
         change = np.linalg.solve(jtw @ jac + np.diag(reg), jtw @ need[active] - reg * params)
         old_t, old_r, old_s = shift, angles, size
-        for alpha in (1.0, 0.5, 0.25, 0.125):
-            shift = _limited(old_t + alpha * scale * change[:3], limit)
-            angles = _limited(so3_log(so3_exp(alpha * change[3:6]) @ so3_exp(old_r)), np.pi / 12)
-            size = np.clip(old_s * np.exp(np.clip(alpha * change[6], -1, 1)), 0.95, 1.25)
-            trial = evaluate()
-            if trial[0] < energy:
-                state = trial
-                break
+        shift = _limited(old_t + damping * scale * change[:3], limit)
+        angles = _limited(so3_log(so3_exp(damping * change[3:6]) @ so3_exp(old_r)), np.pi / 12)
+        size = np.clip(old_s * np.exp(np.clip(damping * change[6], -1, 1)), 0.88, 1.35)
+        if (
+            max(
+                np.linalg.norm(shift - old_t) / scale,
+                np.linalg.norm(angles - old_r),
+                abs(size - old_s),
+            )
+            < 1e-7
+        ):
+            break
+        trial = evaluate()
+        if trial[0] < energy:
+            state = trial
+            damping = min(1.0, 2 * damping)
         else:
             shift, angles, size = old_t, old_r, old_s
-            break
+            damping *= 0.5
+            if damping < 0.1:
+                break
     out = transformed(rest)
     if initial or state[1].max() > 1e-6:
         probes = rigid_probes(
@@ -179,9 +189,14 @@ def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferr
             cost = _rigid_loss(needs / scale) + [
                 1e-5 * ((t / scale) @ (t / scale) + np.log(s) ** 2) for t, s in options
             ]
+            old_t, old_s = shift, size
             shift, size = options[np.argmin(cost)]
-            out = transformed(rest)
-            state = evaluate()
+            if np.any(shift != old_t) or size != old_s:
+                trial = evaluate()
+                if trial[0] < state[0]:
+                    out, state = transformed(rest), trial
+                else:
+                    shift, size = old_t, old_s
     return (
         out,
         step,
@@ -190,6 +205,7 @@ def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferr
             "similarity_scale": float(size),
             "translation_m": shift.tolist(),
             "rotation_deg": float(np.rad2deg(np.linalg.norm(angles))),
+            "rotation_vector": angles.tolist(),
             "translation_limit_m": limit,
             "objective": float(state[0]),
         },
@@ -426,7 +442,18 @@ class S5:
                 result, diagnostics={**result.diagnostics, "solver": "S2", "fallback": str(exc)}
             )
 
-        field = Field(tuple(welded_surface(m) for m in ctx.colliders), ctx.target, part.over)
+        previous = getattr(self, "_previous", {})
+        current = {}
+        for m in ctx.colliders:
+            if m in previous:
+                current[m] = previous[m]
+            else:
+                obstacle = welded_surface(m)
+                current[m] = (Surface(obstacle), edges(obstacle.faces))
+        self._previous = current
+        field = Field(
+            ctx.colliders, ctx.target, part.over, tuple(current[m] for m in ctx.colliders)
+        )
         gap = ctx.scale * ctx.config.gap_ratio
         tol = max(1e-6 * ctx.scale, np.finfo(float).tiny)
         x = w.vertices.copy()

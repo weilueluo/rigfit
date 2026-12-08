@@ -180,3 +180,23 @@ def test_core_only_default_falls_back_and_keeps_split_vertices(context, box, mon
     out = fit(box(), (p,), config=replace(FitConfig(), qa=False, culling="C0")).contacts[p.name]
     assert out.diagnostics["solver"] == "S2" and "open3d" in out.diagnostics["fallback"]
     assert seam_tear(raw, out.mesh) == 0
+
+
+def test_rigid_manifold_finds_containment_and_coplanar_witnesses(context, box):
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_support import RigidManifold
+
+    outer = box()
+    inner = box((0.3, -0.1, 0), (0.08, 0.1, 0.06))
+    for obstacle in (inner, box((0.75, 0.1, 0.2), (0.5, 0.4, 0.4))):
+        target = context(obstacle, PartSpec("moving", outer)).target
+        field = Field((obstacle,), target)
+        p, need, _, count = RigidManifold(
+            field, outer.vertices, outer.faces, np.zeros(3), 0.005
+        ).query(np.eye(3), np.zeros(3), 1.0)
+        assert count == count_crossings(outer, obstacle)
+        assert (count == 0) == (obstacle is inner)
+        assert len(p) > len(outer.vertices)
+        if obstacle is inner:
+            assert np.all(need[: len(outer.vertices)] < 0)
+            assert need.max() > 0.13

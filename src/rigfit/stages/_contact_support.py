@@ -4,7 +4,91 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
 
+from rigfit.core.bvh import Surface
+from rigfit.core.predicates import crossing_pairs
 from rigfit.core.topology import edges, unit
+from rigfit.core.types import Mesh
+
+from ._contact_geometry import _intercepts, contact_sample
+
+
+def _span(x, cells):
+    return np.linalg.norm(np.ptp(x[cells], axis=1), axis=1)
+
+
+def _witnesses(a, e, da, es, b, db, fs, eps):
+    # Distance to a set is 1-Lipschitz. An intersecting simplex cannot have a
+    # vertex farther from the opposite surface than its diameter. Include the
+    # native closest-point precision band before exact closed-set predicates.
+    ei = np.flatnonzero(np.max(abs(da[e]), axis=1) <= es + eps)
+    fi = np.flatnonzero(np.max(abs(db[b.faces]), axis=1) <= fs + eps)
+    if not len(ei) or not len(fi):
+        return
+    patch = Mesh(b.vertices, b.faces[fi])
+    for i, j in crossing_pairs(a, e[ei], patch):
+        yield ei[i], fi[j]
+
+
+class RigidManifold:
+    """All vertices, moving exact witnesses and reciprocal constraints on material inside a part."""
+
+    def __init__(self, field, rest, faces, pivot, gap):
+        self.field, self.rest, self.faces, self.pivot, self.gap = field, rest, faces, pivot, gap
+        self.source = Surface(Mesh(rest, faces))
+        self.e = edges(faces)
+        self.spans = _span(rest, self.e), _span(rest, faces)
+        self.obstacle_spans = [
+            (_span(s.mesh.vertices, e), _span(s.mesh.vertices, s.mesh.faces))
+            for s, e in zip(field.surfaces, field.edges)
+        ]
+
+    def query(self, rotation, shift, scale):
+        center = self.pivot + shift
+        x = center + scale * ((self.rest - self.pivot) @ rotation.T)
+        moving = Mesh(x, self.faces)
+        lo, hi = x.min(0), x.max(0)
+        positions, reciprocal, witnesses = [], [], 0
+        minimum, normals = np.full(len(x), np.inf), np.zeros_like(x)
+        for surface, oe, (low, high), (oes, ofs) in zip(
+            self.field.surfaces, self.field.edges, self.field.bounds, self.obstacle_spans
+        ):
+            sd, normal, _ = contact_sample(surface, x)
+            keep = sd < minimum
+            minimum[keep], normals[keep] = sd[keep], normal[keep]
+            if np.any(hi + self.gap < low) or np.any(lo - self.gap > high):
+                continue
+            ov = surface.mesh.vertices
+            eps = 16 * np.finfo(np.float32).eps * max(surface.scale, scale * self.source.scale)
+            margin = max(self.gap, ofs.max()) + eps
+            inside_box = ((ov >= lo - margin) & (ov <= hi + margin)).all(axis=1)
+            back = np.full(len(ov), np.inf)
+            if inside_box.any():
+                lp = (ov[inside_box] - center) @ rotation / scale + self.pivot
+                dist, n, material = contact_sample(self.source, lp)
+                back[inside_box] = dist * scale
+                bad = dist * scale < self.gap
+                if bad.any():
+                    q = center + scale * ((material[bad] - self.pivot) @ rotation.T)
+                    reciprocal.append((q, self.gap - dist[bad] * scale, -n[bad] @ rotation.T))
+            for reverse in (False, True):
+                if reverse:
+                    a, e, b = surface.mesh, oe, moving
+                    pairs = _witnesses(a, e, back, oes, b, sd, self.spans[1] * scale, eps)
+                else:
+                    a, e, b = moving, self.e, surface.mesh
+                    pairs = _witnesses(a, e, sd, self.spans[0] * scale, b, back, ofs, eps)
+                for ei, fi in pairs:
+                    seg, tri = a.vertices[e[ei]], b.vertices[b.faces[fi]]
+                    witnesses += len(ei)
+                    positions.extend((_intercepts(seg, tri), (tri if reverse else seg).mean(1)))
+        minimum, normals = self.field.order(x, minimum, normals)
+        rows = [(x, self.gap - minimum, normals), *reciprocal]
+        if positions:
+            p = np.vstack(positions)
+            sd, n = self.field.ordered_sample(p)
+            rows.append((p, self.gap - sd, n))
+        p, need, n = zip(*rows)
+        return np.vstack(p), np.concatenate(need), np.vstack(n), witnesses
 
 
 def _envelope(n, e, lengths, ids, heights):
@@ -53,11 +137,11 @@ def rigid_probes(field, x, e, faces, pivot, shift, size, gap, limit, preferred, 
     options = [(shift, size)]
     lever = x[bad] - pivot - shift
     jac = np.einsum("ni,ni->n", n[bad], lever)
-    for sign, bound in ((1.0, 1.25), (-1.0, 0.95)):
+    for sign, bound in ((1.0, 1.35), (-1.0, 0.88)):
         if (sign * jac > 0).any():
             good = sign * jac > 0
             change = np.max(need[bad][good] / abs(jac[good]))
-            options.append((shift, np.clip(size * (1 + sign * change), 0.95, 1.25)))
+            options.append((shift, np.clip(size * (1 + sign * change), 0.88, 1.35)))
         options.append((shift, bound))
     if not fixed:
         mean = (need[bad, None] * n[bad]).sum(0)

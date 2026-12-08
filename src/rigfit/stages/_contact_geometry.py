@@ -25,11 +25,22 @@ def signed_at(surface, p, hit, tolerance=0.0):
     return surface.signed_distance(p, closest=hit, tolerance=tolerance)
 
 
+def contact_sample(surface, p):
+    hit = surface.closest(p)
+    sd = signed_at(surface, p, hit)
+    n = unit(p - hit.points) * np.where(sd < 0, -1.0, 1.0)[:, None]
+    zero = sd == 0
+    n[zero] = hit.normals[zero]
+    return sd, n, hit.points
+
+
 class Field:
-    def __init__(self, obstacles, target, over=()):
-        self.surfaces = [Surface(m) for m in obstacles]
-        self.edges = [edges(m.faces) for m in obstacles]
-        self.bounds = [(m.vertices.min(0), m.vertices.max(0)) for m in obstacles]
+    def __init__(self, obstacles, target, over=(), prepared=None):
+        entries = (
+            [(Surface(m), edges(m.faces)) for m in obstacles] if prepared is None else prepared
+        )
+        self.surfaces, self.edges = map(tuple, zip(*entries))
+        self.bounds = [s.bounds for s in self.surfaces]
         self.center = target.center
         self.axis = unit(target.axis)
         self.over = [i for i, m in enumerate(obstacles) if i and m.name in over]
@@ -52,21 +63,18 @@ class Field:
             if not len(ids):
                 continue
             p = x[ids]
-            hit = s.closest(p)
-            d = signed_at(s, p, hit)
+            d, n, _ = contact_sample(s, p)
             keep = d < sd[ids]
             use = ids[keep]
             sd[use] = d[keep]
-            delta = p[keep] - hit.points[keep]
-            n = unit(delta) * np.where(d[keep] < 0, -1.0, 1.0)[:, None]
-            zero = np.abs(d[keep]) < s.scale * 1e-9
-            n[zero] = hit.normals[keep][zero]
-            normal[use] = n
+            normal[use] = n[keep]
         return sd, normal
 
     def ordered_sample(self, x):
         """A declared outer layer must not settle into the void *under* a thin lining."""
-        sd, normal = self.sample(x)
+        return self.order(x, *self.sample(x))
+
+    def order(self, x, sd, normal):
         if not self.over or not len(x):
             return sd, normal
         base = self.surfaces[0]
