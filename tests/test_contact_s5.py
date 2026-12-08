@@ -158,6 +158,19 @@ def test_layers_use_solved_geometry_in_layer_order(box):
         assert all(count_crossings(m, other) == 0 for other in stack[:i])
 
 
+def test_declared_outer_panel_cannot_seat_below_a_detached_inner_sheet(context, box):
+    pytest.importorskip("open3d")
+    base = box()
+    lining = box((0, 0, 0.535), (0.6, 0.5, 0.006), "inner")
+    m = box((0, 0, 0.517), (0.35, 0.25, 0.006))
+    p = PartSpec("outer", m, mode="rigid", over=("inner",), preplaced=True)
+    ctx = replace(context(base, p), colliders=(base, lining))
+    assert count_crossings(m, lining) == 0  # volume intersections alone cannot see wrong order
+    r = S5().solve(ctx, p, PlacementResult(m, np.eye(4)))
+    assert r.mesh.vertices[:, 2].min() >= lining.vertices[:, 2].max() + ctx.config.gap_ratio - 1e-5
+    assert r.diagnostics["rest_crossings"] == 0
+
+
 def test_core_only_default_falls_back_and_keeps_split_vertices(context, box, monkeypatch):
     monkeypatch.setitem(sys.modules, "open3d", None)
     monkeypatch.setitem(sys.modules, "ipctk", None)

@@ -33,12 +33,13 @@ def signed_at(surface, p, hit, tolerance=0.0):
 
 
 class Field:
-    def __init__(self, obstacles, target):
+    def __init__(self, obstacles, target, over=()):
         self.surfaces = [Surface(m) for m in obstacles]
         self.edges = [edges(m.faces) for m in obstacles]
         self.bounds = [(m.vertices.min(0), m.vertices.max(0)) for m in obstacles]
         self.center = target.center
         self.axis = unit(target.axis)
+        self.over = [i for i, m in enumerate(obstacles) if i and m.name in over]
 
     def count(self, mesh):
         e = edges(mesh.faces)
@@ -68,6 +69,36 @@ class Field:
             zero = np.abs(d[keep]) < s.scale * 1e-9
             n[zero] = hit.normals[keep][zero]
             normal[use] = n
+        return sd, normal
+
+    def ordered_sample(self, x):
+        """A declared outer layer must not settle into the void *under* a thin lining."""
+        sd, normal = self.sample(x)
+        if not self.over or not len(x):
+            return sd, normal
+        base = self.surfaces[0]
+        reach = 0.06 * base.scale
+        for i in self.over:
+            low, high = self.bounds[i]
+            ix = np.flatnonzero(((x >= low - reach) & (x <= high + reach)).all(1))
+            if not len(ix):
+                continue
+            guide = base.closest(x[ix]).normals
+            valid = guide.any(1)
+            ix, guide = ix[valid], guide[valid]
+            surf = self.surfaces[i]
+            t, faces = surf.raycast(x[ix] + reach * guide, -guide)
+            h = reach - t
+            n = surf.normals[faces]
+            cosine = np.einsum("ni,ni->n", n, guide)
+            # Only a local, transverse superposed sheet supplies an ordering
+            # constraint. Grazing hits and unrelated named layers are not walls.
+            near = (h > 0) & (abs(cosine) > 0.25)
+            use = ix[near]
+            ordered = -h[near] * abs(cosine[near])
+            stronger = ordered < sd[use]
+            sd[use[stronger]] = ordered[stronger]
+            normal[use[stronger]] = (n[near] * np.sign(cosine[near, None]))[stronger]
         return sd, normal
 
     def support(self, p, move, gap):

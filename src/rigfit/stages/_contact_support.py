@@ -36,7 +36,7 @@ def _support_height(field, p, d, reach, gap):
 
 def rigid_probes(field, x, e, faces, pivot, shift, size, gap, limit, preferred, fixed):
     """Generate bounded corrections from the *current* full-resolution contact manifold."""
-    need, n = field.sample(x)
+    need, n = field.ordered_sample(x)
     need = gap - need
     _, nodes, hits, _ = field.audit(x, faces, e)
     bad = np.flatnonzero(need > field.surfaces[0].scale * 1e-6)
@@ -76,7 +76,7 @@ def rigid_probes(field, x, e, faces, pivot, shift, size, gap, limit, preferred, 
             if h.max() > 0:
                 options.append((shift + min(h.max() + gap * 1e-3, reach) * d, size))
     q = np.vstack([pivot + t + (s / size) * (probe - pivot - shift) for t, s in options])
-    violations = (gap - field.sample(q)[0]).reshape(len(options), -1)
+    violations = (gap - field.ordered_sample(q)[0]).reshape(len(options), -1)
     return options, violations
 
 
@@ -88,7 +88,7 @@ def warm_start(field, rest, faces, gap):
     signed depth on the material graph moves nearby folds together and leaves
     remote regions exactly at rest.
     """
-    sd, normals = field.sample(rest)
+    sd, normals = field.ordered_sample(rest)
     need = np.maximum(0, gap - sd)
     ids = np.flatnonzero(need > 0)
     if not len(ids):
@@ -119,7 +119,7 @@ def warm_start(field, rest, faces, gap):
             continue
         candidate = rest + offset
         residual = need.copy()
-        residual[move] = np.maximum(0, gap[move] - field.sample(candidate[move])[0])
+        residual[move] = np.maximum(0, gap[move] - field.ordered_sample(candidate[move])[0])
         change = np.linalg.norm(candidate[e[:, 0]] - candidate[e[:, 1]], axis=1) - length
         cost = energy(residual) + 0.0025 * np.mean(offset * offset) + np.mean(change * change)
         if cost < best_cost:

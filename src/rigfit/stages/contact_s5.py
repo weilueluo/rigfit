@@ -102,7 +102,7 @@ def _rigid_seed(field, rest, pivot, gap, scale, limit, fixed, preferred):
         ]
     poses += [(np.zeros(3), a * d, 1.0) for d in basis for a in (-np.pi / 12, np.pi / 12)]
     q = np.vstack([pivot + t + s * (p @ so3_exp(r).T) for t, r, s in poses])
-    sd, _ = field.sample(q)
+    sd, _ = field.ordered_sample(q)
     cost = _rigid_loss((gap - sd.reshape(len(poses), -1)) / scale)
     cost += [1e-5 * ((t / scale) @ (t / scale) + r @ r + np.log(s) ** 2) for t, r, s in poses]
     return [poses[i] for i in np.argsort(cost)[:3]]
@@ -124,7 +124,7 @@ def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferr
 
     def evaluate():
         q = transformed(sample)
-        sd, normal = field.sample(q)
+        sd, normal = field.ordered_sample(q)
         need = (gap - sd) / scale
         energy = _rigid_loss(need) + 1e-5 * (
             (shift / scale) @ (shift / scale) + angles @ angles + np.log(size) ** 2
@@ -426,7 +426,7 @@ class S5:
                 result, diagnostics={**result.diagnostics, "solver": "S2", "fallback": str(exc)}
             )
 
-        field = Field(tuple(welded_surface(m) for m in ctx.colliders), ctx.target)
+        field = Field(tuple(welded_surface(m) for m in ctx.colliders), ctx.target, part.over)
         gap = ctx.scale * ctx.config.gap_ratio
         tol = max(1e-6 * ctx.scale, np.finfo(float).tiny)
         x = w.vertices.copy()
