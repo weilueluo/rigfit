@@ -10,7 +10,7 @@ import numpy as np
 
 from rigfit.codecs.spec_io import load_spec
 from rigfit.core.bvh import Surface
-from rigfit.core.topology import join_meshes, unit
+from rigfit.core.topology import join_meshes, unit, welded_surface
 from rigfit.core.transforms import evaluate, pose_samples
 from rigfit.core.types import (
     AssemblySpec,
@@ -204,7 +204,7 @@ class RigFitPipeline:
         # Harmonization compares other poses to the actual fitting frame.
         motion = tuple(p for p in samples if p is not None and not np.array_equal(p, palette))
         posed = [[_base_at(asset, p)] for p in motion]
-        lower = [body]
+        lower = [welded_surface(body)]
         places, contacts, skins, parts = {}, {}, {}, {}
         raw = {"base": body}
         raw_surfaces = [Surface(body)] if cfg.qa else []
@@ -271,6 +271,11 @@ class RigFitPipeline:
             skins[name] = skin
             parts[name]["skin"] = dict(skin.diagnostics)
             if cfg.qa:
+                labels = placed.vertex_joints
+                if placed.instances:
+                    labels = np.zeros(len(placed.mesh.vertices), int)
+                    for i, (lo, hi, _) in enumerate(placed.instances):
+                        labels[lo:hi] = i
                 points = placed.mesh.vertices[np.unique(placed.mesh.faces)]
                 distances = np.concatenate([s.signed_distance(points) for s in raw_surfaces])
                 depth = -distances[distances < 0] * 1000
@@ -279,12 +284,13 @@ class RigFitPipeline:
                     skin.fitted,
                     mode=part.mode,
                     wall_pairs=_wall_pairs(part, placed),
+                    instance_labels=labels,
                     initial_penetration_mm=float(np.percentile(depth, 99)) if len(depth) else 0.0,
                     gap_m=ctx.scale * cfg.gap_ratio,
                     scale=ctx.scale,
                 )
                 raw_surfaces.append(Surface(placed.mesh))
-            lower.append(skin.fitted)
+            lower.append(welded_surface(skin.fitted))
             for p, stack in zip(motion, posed):
                 stack.append(evaluate(skin.mesh, p))
         bound = tuple(v.mesh for v in skins.values())

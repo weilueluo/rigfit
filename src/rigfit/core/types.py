@@ -404,7 +404,7 @@ class FitConfig:
     """Solver names or instances. Distances are fractions of the base's longest extent."""
 
     placement: object = "P0"
-    contact: object = "S2"
+    contact: object = "S5"
     weights: object = "W2"
     culling: object = "C2"
     vision: object = "masks"

@@ -20,7 +20,7 @@ __all__ = [
     "wall_coherence",
 ]
 
-_RIGID = {"rigid", "single_boot", "paired_rigid", "hinge", "socket"}
+_RIGID = {"rigid", "single_boot", "paired_rigid", "hinge", "socket", "cap"}
 
 
 def _pct(a, q):
@@ -99,8 +99,37 @@ def _rigidity(raw, solved):
     return rot, 1000 * _diameter(offsets), 1000 * _pct(np.linalg.norm(delta, axis=1), 99)
 
 
+def _similarity(raw, solved, labels):
+    a, b = raw.vertices, solved.vertices
+    e = edges(raw.faces)
+    if labels is None:
+        labels = np.zeros(len(a), int)
+    shear, residual = [], []
+    for label in np.unique(labels):
+        ids = labels == label
+        x, y = a[ids] - a[ids].mean(0), b[ids] - b[ids].mean(0)
+        rot, _ = _rotation(y.T @ x)
+        ref = x @ rot.T
+        den = np.sum(ref**2)
+        s = np.sum(ref * y) / den if den else 1.0
+        residual.extend(np.linalg.norm(y - s * ref, axis=1))
+        use = e[ids[e].all(1)]
+        l0, l1 = (np.linalg.norm(v[use[:, 0]] - v[use[:, 1]], axis=1) for v in (a, b))
+        valid = l0 * s > 0
+        shear.extend(np.abs(l1[valid] / (s * l0[valid]) - 1))
+    return _pct(shear, 99), 1000 * _pct(residual, 99)
+
+
 def measure_shape(
-    raw, solved, *, mode="wrap", wall_pairs=(), initial_penetration_mm=None, gap_m=0.0, scale=None
+    raw,
+    solved,
+    *,
+    mode="wrap",
+    wall_pairs=(),
+    initial_penetration_mm=None,
+    gap_m=0.0,
+    scale=None,
+    instance_labels=None,
 ):
     """Compare corresponding placed and solved vertices. Strains are ratios."""
     tear = seam_tear(raw, solved)
@@ -111,6 +140,11 @@ def measure_shape(
     valid = x > 0
     strain = abs(y[valid] / x[valid] - 1)
     rigid = mode in _RIGID
+    if mode == "paired_rigid" and instance_labels is None:
+        instance_labels = components(raw, tolerance=raw.extent * 1e-6)
+    shear, similarity_residual = (
+        _similarity(raw, solved, instance_labels) if rigid else (None, None)
+    )
     rot, coherence, residual = _rigidity(a, b) if rigid else (np.eye(3), None, None)
     na, nb = (face_normals(m.vertices, m.faces, normalize=False) for m in (a, b))
     flipped = np.einsum("ni,ni->n", na @ rot.T, nb) < 0
@@ -134,6 +168,8 @@ def measure_shape(
         "unmeasurable_edges": int((~valid).sum()),
         "raw_seam_tear_mm": tear,
         "rigid_edge_strain_p99": _pct(strain, 99) if rigid and valid.any() else None,
+        "rigid_shear_p99": shear,
+        "intra_instance_residual_p99_mm": similarity_residual,
         "rigid_residual_p99_mm": residual,
         "component_coherence_mm": coherence,
         "bbox_growth_pct": growth,

@@ -1,7 +1,6 @@
 """Raw and augmented-Lagrangian projective contact on welded vertices."""
 
 from dataclasses import replace
-from importlib import import_module
 
 import numpy as np
 from scipy import sparse
@@ -11,7 +10,6 @@ from rigfit.core.bvh import Surface
 from rigfit.core.topology import edges, unit, weld
 from rigfit.core.types import ContactReport
 from rigfit.ports import ContactSolver
-from rigfit.ports.registry import PluginUnavailable
 
 __all__ = ["ContactSolver", "S0", "S2", "S5"]
 
@@ -57,11 +55,13 @@ def _rigid_shift(surfaces, x, gap, scale, iterations):
     return x, k + 1, error
 
 
-def _rotations(rest, x, e):
+def _rotations(rest, x, e, weights=None):
     a, b = e.T
     et, et0 = x[a] - x[b], rest[a] - rest[b]
     cov = np.zeros((len(x), 3, 3))
     outer = et[:, :, None] * et0[:, None, :]
+    if weights is not None:
+        outer *= weights[:, None, None]
     np.add.at(cov, a, outer)
     np.add.at(cov, b, outer)
     u, _, vt = np.linalg.svd(cov)
@@ -134,17 +134,9 @@ class S2:
 
 
 class S5:
-    """Load a drop-in ``rigfit.stages.contact_s5.S5`` without importing it by default."""
+    """Lazy facade; selecting another contact solver does not load S5."""
 
     def solve(self, context, part, placement):
-        module = "rigfit.stages.contact_s5"
-        try:
-            solver = import_module(module).S5()
-        except ModuleNotFoundError as exc:
-            if exc.name != module:
-                raise
-            raise PluginUnavailable(
-                "S5 is not installed; register a contact_solvers override "
-                "or install rigfit.stages.contact_s5.S5"
-            ) from exc
-        return solver.solve(context, part, placement)
+        from .contact_s5 import S5 as Solver
+
+        return Solver().solve(context, part, placement)
