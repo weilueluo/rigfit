@@ -114,7 +114,7 @@ def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferr
     manifold = RigidManifold(field, rest, faces, pivot, gap)
     limit = max(0.10 * scale, 2.5 * max(0.0, -field.sample(rest)[0].min()))
     angles, shift, size = np.zeros(3), np.zeros(3), 1.0
-    initial, nodes, xyz, _ = field.audit(rest, faces, e)
+    witness_weight = 0.0
 
     def transformed(p):
         return pivot + shift + size * ((p - pivot) @ so3_exp(angles).T)
@@ -122,17 +122,21 @@ def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferr
     def evaluate():
         q, need, normal, hits = manifold.query(so3_exp(angles), shift, size)
         need /= scale
-        energy = _rigid_loss(need) + 1e-6 * (
-            (shift / scale) @ (shift / scale) + angles @ angles + np.log(size) ** 2
-        )
+        # Witness rows have variable multiplicity. Score vertex clearance
+        # independently so that adding intersections cannot dilute a deep residual.
+        energy = _rigid_loss(need[: len(rest)]) + witness_weight * hits
+        if len(need) > len(rest):
+            energy += _rigid_loss(need[len(rest) :])
+        energy += 1e-6 * ((shift / scale) @ (shift / scale) + angles @ angles + np.log(size) ** 2)
         return energy, need, normal, (q - pivot - shift) / scale, hits
 
     state = evaluate()
+    initial = state[-1]
+    witness_weight = state[0] / max(1.0, initial, np.sqrt(len(faces)))
+    state = (state[0] + witness_weight * initial, *state[1:])
     if state[1].max() > gap / scale or initial:
         options = [(state, shift, angles, size)]
-        seed = np.vstack(
-            (_subset(rest, 768), _subset(xyz, 384), _subset(rest[np.unique(nodes)], 192))
-        )
+        seed = np.vstack((_subset(rest, 768), _subset(pivot + scale * state[3][len(rest) :], 384)))
         shift, angles, size = _rigid_seed(field, seed, pivot, gap, scale, limit, fixed, preferred)[
             0
         ]
@@ -182,7 +186,18 @@ def _rigid_fit(field, rest, faces, pivot, gap, scale, iterations, fixed, preferr
     out = transformed(rest)
     if initial or state[1].max() > 1e-6:
         probes = rigid_probes(
-            field, out, e, faces, pivot, shift, size, gap, limit, preferred, fixed
+            field,
+            out,
+            e,
+            faces,
+            pivot,
+            shift,
+            size,
+            gap,
+            limit,
+            preferred,
+            fixed,
+            (pivot + shift + scale * state[3], scale * state[1], state[2], state[-1]),
         )
         if probes is not None:
             options, needs = probes
@@ -377,7 +392,8 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
         if not (bad.any() or count):
             break
         p = samples.matrix[bad]
-        push = p.T @ field.support(p @ x, n[bad] * need[bad, None], gap)
+        goals = field.support(p @ x, n[bad] * need[bad, None], gap)
+        push = p.T @ goals
         mass = np.asarray(p.sum(0)).ravel()
         if count:
             dr = _witness_moves(field, x, faces, nodes, points, obs, gap, tol)
@@ -409,6 +425,15 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
         patch_edges = samples.e[neighborhood[samples.e].any(1)]
         if len(patch_edges):
             new = _strain_limit(rest, new, patch_edges, repeats=6)
+        if sweep >= 2 and len(goals):
+            # Smoothing a sharp fold can undo its entire unilateral move.
+            # Restore only the missing normal displacement on active stencils;
+            # leave tangential smoothing and all remote vertices intact.
+            direction = unit(goals)
+            weight = np.asarray(p.sum(0)).ravel()
+            for _ in range(3):
+                deficit = np.maximum(0, np.einsum("ni,ni->n", goals - p @ (new - x), direction))
+                new += (p.T @ (deficit[:, None] * direction)) / np.maximum(weight[:, None], 1e-12)
         if len(walls):
             cr, cf, mapping, off, rep = carrier_data
             outer = new[rep].copy()

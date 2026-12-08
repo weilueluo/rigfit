@@ -52,9 +52,18 @@ class RigidManifold:
         for surface, oe, (low, high), (oes, ofs) in zip(
             self.field.surfaces, self.field.edges, self.field.bounds, self.obstacle_spans
         ):
-            sd, normal, _ = contact_sample(surface, x)
-            keep = sd < minimum
-            minimum[keep], normals[keep] = sd[keep], normal[keep]
+            margin = self.spans[1].max() * scale + self.gap
+            lower = np.linalg.norm(np.maximum(0, np.maximum(low - x, x - high)), axis=1)
+            mask = (lower <= margin) | (lower < minimum)
+            if not surface.is_watertight:
+                mask[:] = True
+            sd = np.full(len(x), np.inf)
+            ids = np.flatnonzero(mask)
+            if len(ids):
+                sd[ids], normal, _ = contact_sample(surface, x[ids])
+                keep = sd[ids] < minimum[ids]
+                use = ids[keep]
+                minimum[use], normals[use] = sd[use], normal[keep]
             if np.any(hi + self.gap < low) or np.any(lo - self.gap > high):
                 continue
             ov = surface.mesh.vertices
@@ -118,24 +127,22 @@ def _support_height(field, p, d, reach, gap):
     return height
 
 
-def rigid_probes(field, x, e, faces, pivot, shift, size, gap, limit, preferred, fixed):
+def rigid_probes(field, x, e, faces, pivot, shift, size, gap, limit, preferred, fixed, contacts):
     """Generate bounded corrections from the *current* full-resolution contact manifold."""
-    need, n = field.ordered_sample(x)
-    need = gap - need
-    _, nodes, hits, _ = field.audit(x, faces, e)
+    points, need, n, hits = contacts
     bad = np.flatnonzero(need > field.surfaces[0].scale * 1e-6)
-    if not len(bad) and not len(hits):
+    if not len(bad) and not hits:
         return None
 
     def evenly(p, count):
         return p[np.linspace(0, len(p) - 1, min(len(p), count), dtype=int)]
 
     bad = np.unique(np.r_[evenly(bad, 384), bad[np.argsort(need[bad])[-128:]]])
-    patch = np.vstack((x[bad], evenly(hits, 384), x[evenly(np.unique(nodes), 256)]))
+    patch = np.vstack((points[bad], evenly(points[len(x) :], 384)))
     guard = np.vstack((evenly(x, 512), x[evenly(e, 256)].mean(1), x[evenly(faces, 256)].mean(1)))
     probe = np.vstack((patch, guard))
     options = [(shift, size)]
-    lever = x[bad] - pivot - shift
+    lever = points[bad] - pivot - shift
     jac = np.einsum("ni,ni->n", n[bad], lever)
     for sign, bound in ((1.0, 1.35), (-1.0, 0.88)):
         if (sign * jac > 0).any():
