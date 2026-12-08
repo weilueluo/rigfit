@@ -62,18 +62,19 @@ def test_enclosing_scale_and_mirrored_winding(context, humanoid, box):
     np.testing.assert_equal(r.mesh.faces[len(m.faces) :] - len(m.vertices), m.faces[:, [0, 2, 1]])
 
 
-def test_p3_rejects_a_clean_but_anatomically_high_observation(context, box):
+def test_p3_accepts_a_lift_supported_by_calibrated_observations(context, box):
     m = box(size=(0.45, 0.24, 0.31))
     part = PartSpec("panel", m, anchor=(0, -0.55, 0), views=_views(m))
     ctx = context(box(), part)
     ctx = replace(ctx, target=replace(ctx.target, points=m.vertices + part.anchor))
     prior = P0().place(ctx, part, m, VisionResult(()))
     result = P3().place(ctx, part, m, PrecomputedMaskVision().observe(ctx, part))
-    assert result.diagnostics["rejected_upper_rise_m"] > 0.025 * ctx.scale
-    np.testing.assert_array_equal(result.mesh.vertices, prior.mesh.vertices)
+    assert "fallback" not in result.diagnostics
+    assert (result.mesh.vertices - prior.mesh.vertices).mean(0) @ ctx.up > 0.025 * ctx.scale
+    np.testing.assert_allclose(result.mesh.vertices.mean(0), [0.12, -0.64, 0.18], atol=0.055)
 
 
-@pytest.mark.parametrize("factor", [0.72, 1.30])
+@pytest.mark.parametrize("factor", [0.60, 1.55])
 def test_complete_concept_masks_cannot_override_anatomical_scale(context, box, factor):
     m = box(size=(0.45, 0.24, 0.31))
     p = PartSpec(
@@ -84,7 +85,7 @@ def test_complete_concept_masks_cannot_override_anatomical_scale(context, box, f
     prior = P0().place(c, p, m, VisionResult(()))
     out = P3().place(c, p, m, PrecomputedMaskVision().observe(c, p))
     ratio = np.cbrt(np.linalg.det(out.transform[:3, :3]) / np.linalg.det(prior.transform[:3, :3]))
-    assert 0.85 - 1e-9 <= ratio <= 1.15 + 1e-9
+    assert 0.70 - 1e-9 <= ratio <= 1.38 + 1e-9
     if "fallback" in out.diagnostics:
         np.testing.assert_array_equal(out.transform, prior.transform)
     else:

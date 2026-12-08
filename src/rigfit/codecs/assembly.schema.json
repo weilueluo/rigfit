@@ -24,7 +24,7 @@
         "projection": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/row"}},
         "direction": {"$ref": "#/$defs/vector"}, "visible_only": {"type": "boolean"},
         "mask": {"type": "string"}, "foreground": {"type": "string"}, "image": {"type": "string"},
-        "base_foreground": {"type": "string"}
+        "base_foreground": {"type": "string"}, "occluder": {"type": "string"}
       }
     },
     "part": {

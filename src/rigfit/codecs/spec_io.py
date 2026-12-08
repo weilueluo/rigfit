@@ -89,7 +89,7 @@ def load_spec(path) -> AssemblySpec:
     for spec in doc.pop("parts"):
         views = []
         for v in spec.pop("views", []):
-            for k in ("mask", "foreground", "image", "base_foreground"):
+            for k in ("mask", "foreground", "image", "base_foreground", "occluder"):
                 if k in v:
                     with Image.open(path.parent / v[k]) as im:
                         if k == "image":

@@ -1,10 +1,17 @@
 """Gate part observations in calibrated pixel coordinates before registration."""
 
+import base64
+import hashlib
+import io
+import json
+import os
+import urllib.request
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import distance_transform_edt, gaussian_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter, label
 from scipy.spatial import ConvexHull, cKDTree
 from scipy.special import expit
 
@@ -15,12 +22,14 @@ from rigfit.ports.registry import PluginUnavailable
 __all__ = [
     "BiRefNetMatting",
     "ConceptColorVision",
+    "FalSam3Vision",
     "GroundingDinoBoxes",
     "LocalModelVision",
     "NullVision",
     "PrecomputedMaskVision",
     "Sam3Masks",
     "calibrate_cardinal",
+    "coordinate_observations",
     "gate",
     "project_roi",
 ]
@@ -30,7 +39,7 @@ def calibrate_cardinal(context, view, foreground):
     """Fit one isotropic pixels/metre scale and image translation, never a camera yaw."""
     up, fwd = context.up, context.forward
     side = unit(np.cross(fwd, up))
-    ray = {"front": -fwd, "back": fwd, "left": -side, "right": side}[view.name]
+    ray = {"front": -fwd, "back": fwd, "left": side, "right": -side}[view.name]
     rows = np.stack((unit(np.cross(ray, up)), -up))
     pixel = np.column_stack(np.where(foreground))[:, ::-1]
     if not len(pixel) or np.any(np.ptp(pixel, axis=0) == 0):
@@ -105,7 +114,7 @@ class NullVision:
 
 
 class PrecomputedMaskVision:
-    def observe(self, context, part):
+    def observe(self, context, part, *, clip_to_roi=False):
         views, reports = [], {}
         for view in part.views:
             if view.mask is None:
@@ -130,6 +139,11 @@ class PrecomputedMaskVision:
             roi = project_roi(context, view.projection, view.mask.shape, part)
             mask, reports[view.name] = gate(view.mask, fg, roi)
             if mask.any():
+                if not clip_to_roi:
+                    islands, count = label(view.mask & fg, structure=np.ones((3, 3), bool))
+                    keep = np.zeros(count + 1, bool)
+                    keep[islands[mask]] = True
+                    mask = keep[islands]
                 views.append(replace(view, mask=mask))
         return VisionResult(tuple(views), reports)
 
@@ -143,6 +157,165 @@ def _foreground(image):
     bg = np.median(border, axis=0)
     noise = np.linalg.norm(border - bg, axis=1)
     return np.linalg.norm(rgb - bg, axis=2) > max(4.0, 3 * np.median(noise))
+
+
+def _image_url(image):
+    buf = io.BytesIO()
+    Image.fromarray(np.asarray(image, dtype=np.uint8)).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class FalSam3Vision:
+    """Opt-in hosted segmentation; cache inference, not ROI-dependent selections."""
+
+    endpoint = "https://fal.run/fal-ai/sam-3/image"
+
+    def __init__(
+        self,
+        fal_api_key=None,
+        *,
+        prompts: dict[str, list[str]] | None = None,
+        cache_dir=None,
+        generate_prompts=False,
+        openai_api_key=None,
+    ):
+        self.key = fal_api_key or os.environ.get("FAL_API_KEY")
+        if not self.key:
+            raise PluginUnavailable("fal_sam3 requires FAL_API_KEY")
+        self.openai_key = openai_api_key or os.environ.get("OPENAI_API_KEY")
+        self.generate_prompts = generate_prompts
+        self.prompts = prompts or {}
+        if not isinstance(self.prompts, dict) or any(
+            not isinstance(words, list)
+            or not words
+            or not all(isinstance(w, str) and w.strip() for w in words)
+            for words in self.prompts.values()
+        ):
+            raise ValueError("prompts must map part identifiers to lists of nonempty phrases")
+        self.cache = Path(cache_dir) if cache_dir is not None else None
+
+    def _request(self, url, payload, auth):
+        body = json.dumps(payload, sort_keys=True).encode()
+        cache = None
+        if self.cache is not None:
+            cache = self.cache / (hashlib.sha256(url.encode() + body).hexdigest() + ".json")
+            if cache.exists():
+                return json.loads(cache.read_bytes())
+        request = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}
+        )
+        request.add_unredirected_header("Authorization", auth)
+        with urllib.request.urlopen(request, timeout=90) as response:
+            result = json.load(response)
+        if url == self.endpoint:
+            for entry in result["masks"]:
+                location = entry["url"]
+                if location.startswith("https://"):
+                    # Download public mask URLs without ever forwarding the API key.
+                    with urllib.request.urlopen(location, timeout=60) as response:
+                        data = base64.b64encode(response.read()).decode("ascii")
+                    entry["url"] = "data:image/png;base64," + data
+                elif not location.startswith("data:image/"):
+                    raise ValueError("unexpected SAM 3 mask URL")
+        if cache is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(result), encoding="utf-8")
+        return result
+
+    def _phrases(self, part):
+        if part.name in self.prompts:
+            return self.prompts[part.name]
+        stem, sep, suffix = part.name.rpartition("_")
+        phrase = (
+            stem if sep and suffix.lower() in ("l", "r", "left", "right") else part.name
+        ).replace("_", " ")
+        if not self.generate_prompts or part.exemplar is None:
+            return [phrase]
+        if not self.openai_key:
+            raise PluginUnavailable("generating exemplar prompts requires OPENAI_API_KEY")
+        content = [
+            {
+                "type": "text",
+                "text": f"Describe this isolated {phrase} in one short visual noun "
+                "phrase for image segmentation. Return only the phrase.",
+            },
+            {"type": "image_url", "image_url": {"url": _image_url(part.exemplar)}},
+        ]
+        result = self._request(
+            "https://api.openai.com/v1/chat/completions",
+            {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": content}]},
+            "Bearer " + self.openai_key,
+        )
+        return [result["choices"][0]["message"]["content"].strip() or phrase]
+
+    def _candidates(self, image, phrases):
+        url = _image_url(image)
+        for phrase in phrases:
+            response = self._request(
+                self.endpoint,
+                {
+                    "image_url": url,
+                    "prompt": phrase,
+                    "return_multiple_masks": True,
+                    "max_masks": 32,
+                    "include_scores": True,
+                    "apply_mask": False,
+                    "sync_mode": True,
+                },
+                "Key " + self.key,
+            )
+            scores = response.get("scores") or []
+            for i, entry in enumerate(response["masks"]):
+                data = base64.b64decode(entry["url"].split(",", 1)[1], validate=True)
+                with Image.open(io.BytesIO(data)) as im:
+                    if im.size != image.shape[1::-1]:
+                        raise ValueError("SAM 3 mask differs from input pixel coordinates")
+                    band = im.getchannel("A") if "A" in im.getbands() else None
+                    if band is None or band.getextrema() == (255, 255):
+                        band = im.convert("L")
+                    mask = np.asarray(band) >= 128
+                yield mask, scores[i] if i < len(scores) and scores[i] is not None else 1.0
+
+    def observe(self, context, part):
+        side = unit(np.cross(context.forward, context.up))
+        body = context.body.vertices @ side
+        region = context.target.points @ side - (body.min() + body.max()) / 2
+        flank = "right" if region.min() > 0 else "left" if region.max() < 0 else None
+        views, reports = [], {}
+        phrases = None
+        for view in part.views:
+            if flank and view.name in ("left", "right") and view.name != flank:
+                reports[view.name] = {"status": "needs_hint", "reason": "contralateral view"}
+                continue
+            if view.mask is not None or view.image is None:
+                views.append(view)
+                continue
+            fg = view.foreground if view.foreground is not None else _foreground(view.image)
+            if view.projection is None:
+                matte = fg if view.base_foreground is None else view.base_foreground
+                try:
+                    view = calibrate_cardinal(context, view, matte)
+                except ValueError as exc:
+                    reports[view.name] = {"status": "needs_hint", "reason": str(exc)}
+                    continue
+            roi = project_roi(context, view.projection, fg.shape, part)
+            mask = np.zeros_like(fg)
+            best = -1.0
+            if phrases is None:
+                phrases = self._phrases(part)
+            for candidate, confidence in self._candidates(view.image, phrases):
+                clipped, _ = gate(candidate, fg, roi)
+                if not clipped.any():
+                    continue
+                if flank and view.name in ("front", "back"):
+                    rank = confidence * clipped.sum() / np.count_nonzero(candidate | roi)
+                    if rank > best:
+                        mask, best = candidate, rank
+                else:
+                    mask |= candidate
+            views.append(replace(view, foreground=fg, mask=mask, visible_only=True))
+        result = PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
+        return VisionResult(result.views, {**reports, **result.diagnostics})
 
 
 def _lab(rgb):
@@ -212,7 +385,9 @@ class ConceptColorVision:
                     mask = fg & ~v.base_foreground
                 v = replace(v, foreground=fg, mask=mask, visible_only=True)
             views.append(v)
-        result = PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
+        result = PrecomputedMaskVision().observe(
+            context, replace(part, views=tuple(views)), clip_to_roi=True
+        )
         return VisionResult(
             result.views,
             {
@@ -253,6 +428,89 @@ def _rgb_tensor(image, size):
     rgb -= np.array([0.485, 0.456, 0.406], np.float32)
     rgb /= np.array([0.229, 0.224, 0.225], np.float32)
     return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
+
+
+def coordinate_observations(parts, contexts, observations, *, duplicate_iou=0.80):
+    """Resolve cross-part merged masks and attach higher-layer occluders automatically."""
+    specs = {p.name: p for p in parts}
+    full = {}
+    for name, obs in observations.items():
+        if name not in specs or name not in contexts:
+            continue
+        for view in obs.views:
+            diag = obs.diagnostics.get(view.name, {})
+            if (
+                view.mask is not None
+                and view.mask.any()
+                and view.projection is not None
+                and diag.get("evidence") != "positive support"
+            ):
+                full[(name, view.name)] = view
+
+    def mask_iou(a, b):
+        return float((a & b).sum()) / max(1, int((a | b).sum()))
+
+    roi_cache = {}
+
+    def roi_score(name, vn):
+        key = (name, vn)
+        if key not in roi_cache:
+            view = full[key]
+            roi = project_roi(contexts[name], view.projection, view.mask.shape, specs[name])
+            roi_cache[key] = mask_iou(view.mask, roi)
+        return roi_cache[key]
+
+    dropped = {}
+    view_names = sorted({vn for _, vn in full})
+    for vn in view_names:
+        present = [p.name for p in parts if (p.name, vn) in full]
+        for i, a in enumerate(present):
+            for b in present[i + 1 :]:
+                ma, mb = full[(a, vn)].mask, full[(b, vn)].mask
+                if ma.shape != mb.shape:
+                    continue
+                iou = mask_iou(ma, mb)
+                if iou >= duplicate_iou:
+                    winner, loser = (a, b) if roi_score(a, vn) >= roi_score(b, vn) else (b, a)
+                    dropped.setdefault((loser, vn), f"merged with {winner} (IoU={iou:.2f})")
+
+    higher = {p.name: set() for p in parts}
+    for p in parts:
+        for q in parts:
+            if q.name != p.name and (p.name in q.over or q.layer > p.layer):
+                higher[p.name].add(q.name)
+
+    updated = {}
+    for name, obs in observations.items():
+        if name not in specs:
+            updated[name] = obs
+            continue
+        diags = {k: dict(v) for k, v in obs.diagnostics.items()}
+        views = []
+        for view in obs.views:
+            key = (name, view.name)
+            if key in dropped:
+                diags[view.name] = {
+                    **diags.get(view.name, {}),
+                    "status": "needs_hint",
+                    "reason": dropped[key],
+                }
+                continue
+            if view.occluder is None and key in full:
+                occ = np.zeros_like(view.mask, dtype=bool)
+                for other in higher.get(name, ()):
+                    okey = (other, view.name)
+                    if okey in full and okey not in dropped:
+                        om = full[okey].mask
+                        if om.shape == view.mask.shape and mask_iou(view.mask, om) < duplicate_iou:
+                            occ |= om
+                occ &= ~view.mask
+                if occ.any():
+                    view = replace(view, occluder=occ)
+            views.append(view)
+        updated[name] = VisionResult(tuple(views), diags)
+    return updated
+
 
 
 class BiRefNetMatting:

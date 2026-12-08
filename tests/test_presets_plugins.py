@@ -35,7 +35,8 @@ def test_smpl_ankle_role_preserves_opposite_joint_spelling(humanoid, box):
     assert (target.joint, target.mirror_joint) == (3, 4)
 
 
-def test_registry_scope_and_entry_points():
+def test_registry_scope_and_entry_points(monkeypatch):
+    monkeypatch.setenv("FAL_API_KEY", "offline-registry-fixture")
     r = Registry()
     custom = GenericPreset()
     r.register("presets", "fixture", custom)

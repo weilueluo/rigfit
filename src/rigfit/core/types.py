@@ -297,6 +297,7 @@ class View:
     direction: NDArray | None = None
     visible_only: bool = False
     base_foreground: NDArray | None = None
+    occluder: NDArray | None = None
 
     def __post_init__(self):
         if self.projection is None:
@@ -318,15 +319,15 @@ class View:
                 raise ValueError("view direction must lie in the projection null space")
             object.__setattr__(self, "projection", p)
             object.__setattr__(self, "direction", _array(ray / length))
-        for key in ("mask", "foreground", "image", "base_foreground"):
+        for key in ("mask", "foreground", "image", "base_foreground", "occluder"):
             value = getattr(self, key)
             if value is not None:
                 object.__setattr__(self, key, _array(value, None if key == "image" else bool))
         sizes = set()
-        for m in (self.mask, self.foreground, self.base_foreground):
+        for m in (self.mask, self.foreground, self.base_foreground, self.occluder):
             if m is not None:
                 if m.ndim != 2 or not all(m.shape):
-                    raise ValueError("mask and foreground must be nonempty pixel planes")
+                    raise ValueError("observation masks must be nonempty pixel planes")
                 sizes.add(m.shape)
         if self.image is not None:
             if self.image.ndim != 3 or self.image.shape[2] not in (3, 4):

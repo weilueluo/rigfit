@@ -2,13 +2,333 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from PIL import Image, ImageDraw
 
 from rigfit import Mesh, PartSpec, View
 from rigfit.core.topology import join_meshes, unit
 from rigfit.core.transforms import so3_exp, transform_mesh
 from rigfit.core.types import Target, VisionResult
 from rigfit.stages.placement import P0, P3
-from rigfit.stages.vision import ConceptColorVision, calibrate_cardinal, project_roi
+from rigfit.stages.vision import (
+    ConceptColorVision,
+    PrecomputedMaskVision,
+    calibrate_cardinal,
+    project_roi,
+)
+
+
+def _concept_views(ctx, mesh, center, *, visible=False):
+    """Independent orthographic renders; pixel centers sample visible cuboids exactly."""
+    side = unit(np.cross(ctx.forward, ctx.up))
+    views = []
+    for name, ray in (
+        ("front", -ctx.forward),
+        ("back", ctx.forward),
+        ("left", side),
+        ("right", -side),
+    ):
+        rows = 90 * np.stack((unit(np.cross(ray, ctx.up)), -ctx.up))
+        p = np.column_stack((rows, 47.5 - rows @ center))
+        xy = mesh.vertices @ rows.T + p[:, 3]
+        if visible:
+            yy, xx = np.indices((96, 96))
+            lo, hi = xy.min(0), xy.max(0)
+            mask = (xx >= lo[0]) & (xx <= hi[0]) & (yy >= lo[1]) & (yy <= hi[1])
+        else:
+            im = Image.new("1", (96, 96))
+            draw = ImageDraw.Draw(im)
+            for triangle in xy[mesh.faces]:
+                draw.polygon([tuple(pt) for pt in triangle], fill=1)
+            mask = np.asarray(im)
+        views.append(View(name, p, mask, direction=ray, visible_only=visible))
+    return tuple(views)
+
+
+def _socket(context, box, mesh, *, lock=True):
+    part = PartSpec("part", mesh, anchor=(0, 0, 0), source_forward=(0, -1, 0) if lock else None)
+    ctx = context(box((0, 0, -2)), part)
+    ctx = replace(ctx, target=Target(np.zeros(3), mesh.vertices, ctx.up))
+    return ctx, part, P0().place(ctx, part, mesh, VisionResult(()))
+
+
+def _fit_masks(ctx, part, views):
+    part = replace(part, views=views)
+    obs = PrecomputedMaskVision().observe(ctx, part)
+    assert len(obs.views) == len(views), obs.diagnostics
+    return P3().place(ctx, part, part.mesh, obs)
+
+
+@pytest.mark.parametrize("up,fwd", [((0, 0, 1), (0, -1, 0)), ((0, 1, 0), (0, 0, 1))])
+def test_left_flank_shows_the_nose_on_image_left(context, box, up, fwd):
+    ctx = replace(context(box(), PartSpec("p", box())), up=np.array(up), forward=np.array(fwd))
+    nose, tail = 0.7 * ctx.forward, -0.3 * ctx.forward
+    for name, sign in (("left", -1), ("right", 1)):
+        camera = calibrate_cardinal(ctx, View(name), np.ones((32, 32), bool))
+        x = np.stack((tail, np.zeros(3), nose)) @ camera.projection[0, :3] + camera.projection[0, 3]
+        assert np.all(sign * np.diff(x) > 0)
+        assert abs(x[2] - x[1]) > abs(x[0] - x[1])
+
+
+def test_only_roi_connected_foreground_islands_survive(context, box):
+    ctx, part, _ = _socket(context, box, box(size=(0.2, 0.2, 0.2)))
+    view = _concept_views(ctx, part.mesh, np.zeros(3))[0]
+    roi = project_roi(ctx, view.projection, view.mask.shape, part)
+    mask = view.mask.copy()
+    mask[46:49, 48:76] = True
+    mask[13:16, 8:12] = True
+    fg = np.ones_like(mask)
+    fg[:, 72:] = False
+    occ = np.zeros_like(mask, dtype=np.uint8)
+    occ[:30] = 255
+    view = replace(view, mask=mask, foreground=fg, occluder=occ)
+    part = replace(part, views=(view,))
+    (result,) = PrecomputedMaskVision().observe(ctx, part).views
+    assert result.mask[47, 70] and not roi[47, 70]
+    assert not result.mask[14, 9] and not result.mask[47, 73]
+    assert result.occluder.dtype == bool
+    np.testing.assert_array_equal(result.occluder, occ != 0)
+    (strict,) = ConceptColorVision().observe(ctx, part).views
+    np.testing.assert_array_equal(strict.mask, mask & fg & roi)
+    for bad in (occ[..., None], occ[:-1]):
+        with pytest.raises(ValueError):
+            replace(view, occluder=bad)
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_registered_occluded_lower_layer_keeps_its_full_scale(context, box, visible):
+    from rigfit.stages.placement import _scores
+
+    mesh = box(size=(0.5, 0.34, 0.32))
+    ctx, part, prior = _socket(context, box, mesh)
+    shift = np.array([0.03, -0.025, 0])
+    expected = prior.mesh.with_vertices(prior.mesh.vertices + shift)
+    yy, xx = np.indices((96, 96))
+    views = []
+    for v in _concept_views(ctx, expected, np.zeros(3), visible=visible):
+        occ = (xx > 52) | (yy < 43)
+        views.append(replace(v, mask=v.mask & ~occ, occluder=occ))
+    assert _scores(ctx, views)(expected, np.eye(4)) == pytest.approx(0, abs=1e-8)
+    unoccluded = [replace(v, occluder=None) for v in views]
+    assert _scores(ctx, unoccluded)(expected, np.eye(4)) > 0.25
+    result = _fit_masks(ctx, part, tuple(views))
+    assert "fallback" not in result.diagnostics
+    assert len(result.diagnostics["views"]) == 4
+    assert result.mesh.extent == pytest.approx(expected.extent, abs=0.025)
+    np.testing.assert_allclose(result.mesh.vertices.mean(0), shift, atol=0.015)
+
+
+def test_thin_bar_has_a_gradient_before_contact_and_registers(context, box):
+    from rigfit.stages.placement import _scores
+
+    ctx, part, prior = _socket(context, box, box(size=(0.45, 0.04, 0.024)))
+    expected = prior.mesh.with_vertices(prior.mesh.vertices + [0, 0, 0.10])
+    views = _concept_views(ctx, expected, np.zeros(3))
+    score = _scores(ctx, views)
+
+    # Both probes are disjoint from the thin bar, but one is two pixels closer.
+    def loss(offset):
+        mat = np.eye(4)
+        mat[2, 3] = offset
+        return score(prior.mesh, mat)
+
+    assert 0.55 < loss(0.06) < loss(0.04) < 1
+    result = _fit_masks(ctx, part, views)
+    assert "fallback" not in result.diagnostics and len(result.diagnostics["views"]) == 4
+    assert result.mesh.vertices.mean(0)[2] == pytest.approx(0.10, abs=0.012)
+
+
+def test_portable_pixel_depth_agrees_with_independent_first_hits(box):
+    from rigfit.core.bvh import Surface
+    from rigfit.stages._placement_depth import pixel_depth
+
+    mesh = join_meshes((box(), box((0.3, 0.2, 0.2), (0.5, 0.5, 0.7))))
+    r = so3_exp([0.3, -0.5, 0.2])
+    rows = np.array([[13, 2, 0], [1, -11, 0]]) @ r.T
+    ray, near = r[:, 2], -2.0
+    p = np.column_stack((rows, [10.1, 9.7]))
+    lo, hi = np.array([3, 2]), np.array([19, 17])
+    depth = pixel_depth(mesh.vertices, mesh.faces, p, ray, near, lo, hi)
+    yy, xx = np.mgrid[lo[1] : hi[1], lo[0] : hi[0]]
+    pixels = np.column_stack((xx.ravel(), yy.ravel()))
+    origins = (pixels - p[:, 3]) @ np.linalg.pinv(rows).T + near * ray
+    expected = Surface(mesh, backend="scipy").rays(origins, ray)
+    assert np.isinf(expected).any() and np.isfinite(expected).any()
+    np.testing.assert_allclose(depth.ravel(), expected, atol=1e-10)
+
+
+@pytest.mark.parametrize("asymmetric", [False, True])
+def test_quarter_turn_search_requires_decisive_evidence_to_flip(context, box, asymmetric):
+    mesh = box(size=(0.18, 0.12, 0.42))
+    if asymmetric:
+        mesh = join_meshes((mesh, box((0.16, -0.09, 0.15), (0.25, 0.13, 0.12))))
+    ctx, part, prior = _socket(context, box, mesh, lock=False)
+    center = (prior.mesh.vertices.max(0) + prior.mesh.vertices.min(0)) / 2
+    flipped = (prior.mesh.vertices - center) @ so3_exp(np.pi * ctx.up).T + center
+    views = _concept_views(ctx, mesh.with_vertices(flipped), center)
+    if not asymmetric:
+        views = tuple(replace(v, mask=np.roll(v.mask, 1, axis=1)) for v in views)
+    result = _fit_masks(ctx, part, views)
+    assert "fallback" not in result.diagnostics
+    assert result.diagnostics["yaw_degrees"] == (180 if asymmetric else 0)
+    assert result.diagnostics["silhouette_loss"] < 0.12
+    if asymmetric:
+        # A declared source direction is authoritative even when the image suggests a flip.
+        locked = replace(part, source_forward=(0, -1, 0))
+        locked_fit = _fit_masks(ctx, locked, views)
+        assert locked_fit.diagnostics.get("yaw_degrees", 0) == 0
+
+
+@pytest.mark.parametrize("height,accept", [(0.17, True), (0.26, False)])
+def test_measured_lift_stops_only_at_terminal_axial_column(context, box, height, accept):
+    from rigfit import Asset, Skeleton
+    from rigfit.stages._placement_geometry import upper_axial_cap
+
+    mesh = box(size=(0.40, 0.26, 0.20))
+    part = PartSpec("part", mesh, mode="socket", bone="a", source_forward=(0, -1, 0))
+    local = np.stack((np.eye(4), np.eye(4)))
+    local[1, 2, 3] = 0.20
+    ctx = context(Asset((box(),), Skeleton(("a", "b"), [-1, 0], local)), part)
+    ctx = replace(ctx, target=replace(ctx.target, points=mesh.vertices))
+    assert upper_axial_cap(ctx) == pytest.approx(0.20)
+    prior = P0().place(ctx, part, mesh, VisionResult(()))
+    expected = prior.mesh.with_vertices(
+        prior.mesh.vertices + (height - prior.mesh.vertices[:, 2].max()) * ctx.up
+    )
+    views = _concept_views(ctx, expected, np.zeros(3))
+    result = _fit_masks(ctx, part, views)
+    if accept:
+        assert "fallback" not in result.diagnostics
+        assert result.mesh.vertices[:, 2].max() == pytest.approx(height, abs=0.012)
+    else:
+        assert result.diagnostics["fallback"] == "registered upper envelope exceeds anatomical cap"
+        np.testing.assert_array_equal(result.mesh.vertices, prior.mesh.vertices)
+
+
+def test_unseen_upper_envelope_cannot_rise_above_both_prior_and_mask(context, box):
+    mesh = box(size=(0.50, 0.38, 0.32))
+    ctx, part, prior = _socket(context, box, mesh)
+    expected = mesh.with_vertices(prior.mesh.vertices + 0.08 * ctx.up)
+    occ = np.indices((96, 96))[0] < 40
+    views = tuple(
+        replace(v, mask=v.mask & ~occ, occluder=occ)
+        for v in _concept_views(ctx, expected, np.zeros(3))
+    )
+    result = _fit_masks(ctx, part, views)
+    assert result.diagnostics["fallback"] == "registered upper envelope exceeds observed silhouette"
+    np.testing.assert_array_equal(result.mesh.vertices, prior.mesh.vertices)
+
+
+@pytest.mark.parametrize("spread,visible", [(0.07, False), (-0.045, True)])
+def test_registered_pair_preserves_separation_scale_and_joint_assignments(
+    context, box, humanoid, spread, visible
+):
+    pods = [box((s * 0.17, 0, 0), (0.12, 0.15, 0.18)) for s in (-1, 1)]
+    mesh = join_meshes(pods)
+    part = PartSpec("pair", mesh, mode="paired_rigid", bones=("LeftFoot", "RightFoot"))
+    ctx = context(humanoid, part)
+    prior = P0().place(ctx, part, mesh, VisionResult(()))
+    base = transform_mesh(mesh, prior.transform).vertices
+    mid = (base.min(0) + base.max(0)) / 2
+    shift, scale = np.array([0.025, -0.04, 0.045]), 0.78
+    x = (base - mid) * scale + mid + shift
+    x[:, 0] += np.sign(base[:, 0] - mid[0]) * spread
+    if visible:
+        # Clear the lower support so both cuboid footprints are directly measurable.
+        x[:, 2] += ctx.target.points[:, 2].max() + 0.005 - x[:, 2].min()
+        halves = [
+            _concept_views(ctx, pod.with_vertices(v), mid, visible=True)
+            for pod, v in zip(pods, np.split(x, 2))
+        ]
+        views = tuple(replace(a, mask=a.mask | b.mask) for a, b in zip(*halves))
+    else:
+        views = _concept_views(ctx, mesh.with_vertices(x), mid)
+    result = _fit_masks(ctx, part, views)
+    assert "fallback" not in result.diagnostics
+    assert result.diagnostics["bilateral_spread_m"] == pytest.approx(spread, abs=0.018)
+    assert np.cbrt(
+        np.linalg.det(result.transform[:3, :3]) / np.linalg.det(prior.transform[:3, :3])
+    ) == pytest.approx(scale, abs=0.06)
+    assert set(result.vertex_joints) == {3, 4}
+    for j in (3, 4):
+        selected = result.vertex_joints == j
+        assert selected.sum() == 8
+        c = result.mesh.vertices[selected].mean(0)
+        assert (c[0] > mid[0]) == (j == 3)
+        np.testing.assert_allclose(c, x[selected].mean(0), atol=0.014)
+
+
+def test_fal_sam3_selects_by_geometry_and_caches_offline(context, box, monkeypatch, tmp_path):
+    import base64
+    import io
+    import json
+    import urllib.request
+
+    from rigfit.ports.registry import PluginUnavailable
+    from rigfit.stages.vision import FalSam3Vision
+
+    monkeypatch.delenv("FAL_API_KEY", raising=False)
+    with pytest.raises(PluginUnavailable, match="FAL_API_KEY"):
+        FalSam3Vision()
+    monkeypatch.setenv("FAL_API_KEY", "fixture")
+    center = np.array([0.3, 0, 0])
+    mesh = box(center, (0.25, 0.22, 0.30))
+    part = PartSpec("outer_panel_left", mesh)
+    ctx = context(box(), part)
+    ctx = replace(ctx, target=Target(center, mesh.vertices, ctx.up))
+    views = _concept_views(ctx, mesh, center)
+    image = np.zeros((96, 96, 3), np.uint8)
+    part = replace(
+        part,
+        views=tuple(
+            replace(v, image=image, mask=None, foreground=np.ones((96, 96), bool)) for v in views
+        ),
+    )
+    candidates = []
+    for y, x, n in ((41, 42, 12), (51, 53, 5), (10, 5, 15)):
+        mask = np.zeros(image.shape[:2], bool)
+        mask[y : y + n, x : x + n] = True
+        candidates.append(mask)
+    urls = []
+    for mask in candidates:
+        buf = io.BytesIO()
+        Image.fromarray(mask).save(buf, "PNG")
+        urls.append({"url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()})
+    calls = []
+
+    def http(request, timeout):
+        if isinstance(request, str):
+            assert request == "https://cdn.example.invalid/mask.png"
+            return io.BytesIO(base64.b64decode(urls[0]["url"].split(",")[1]))
+        body = json.loads(request.data)
+        if request.full_url == "https://api.openai.com/v1/chat/completions":
+            assert request.get_header("Authorization") == "Bearer fixture-2"
+            assert body["messages"][0]["content"][1]["type"] == "image_url"
+            return io.BytesIO(b'{"choices":[{"message":{"content":"visual phrase"}}]}')
+        calls.append(body["prompt"])
+        assert request.full_url == "https://fal.run/fal-ai/sam-3/image"
+        assert request.get_header("Authorization") == "Key fixture"
+        assert body["return_multiple_masks"] and body["include_scores"] and not body["apply_mask"]
+        masks = [{"url": "https://cdn.example.invalid/mask.png"}, *urls[1:]]
+        return io.BytesIO(json.dumps({"masks": masks, "scores": [0.85, 0.95, 1]}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", http)
+    provider = FalSam3Vision(cache_dir=tmp_path)
+    for _ in range(2):
+        obs = provider.observe(ctx, part)
+        assert {v.name for v in obs.views} == {"front", "left", "back"}
+        assert obs.diagnostics["right"]["reason"] == "contralateral view"
+        for v in obs.views:
+            assert v.visible_only
+            expected = candidates[0] | candidates[1] if v.name == "left" else candidates[0]
+            np.testing.assert_array_equal(v.mask, expected)
+    assert calls == ["outer panel"]  # Identical images/prompts can share raw masks across views.
+    custom = FalSam3Vision(prompts={part.name: ["piece"]}, cache_dir=tmp_path)
+    custom.observe(ctx, part)
+    assert calls == ["outer panel", "piece"]
+    exemplar = replace(part, exemplar=image)
+    generated = FalSam3Vision(generate_prompts=True, openai_api_key="fixture-2", cache_dir=tmp_path)
+    generated.observe(ctx, exemplar)
+    assert calls == ["outer panel", "piece", "visual phrase"]
 
 
 def _arch(angle):
@@ -47,7 +367,7 @@ def test_cardinal_calibration_and_concept_roi(context, box):
         image[y : y + 9, 60:69] = [190, 45, 20]
         views.append(View(name=name, image=image))
     np.testing.assert_allclose(rays["front"], -ctx.forward)
-    np.testing.assert_allclose(rays["left"], -unit(np.cross(ctx.forward, ctx.up)))
+    np.testing.assert_allclose(rays["left"], unit(np.cross(ctx.forward, ctx.up)))
     assert rays["front"] @ rays["left"] == 0
     np.testing.assert_allclose(rays["left"], -rays["right"])
     exemplar = np.zeros((15, 15, 4), np.uint8)
@@ -549,7 +869,7 @@ def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region
     body, surface = Surface(ctx.body), Surface(expected)
     yy, xx = np.indices((64, 64))
     views = []
-    for name, ray in (("front", -ctx.forward), ("left", np.cross(ctx.up, ctx.forward))):
+    for name, ray in (("front", -ctx.forward), ("left", np.cross(ctx.forward, ctx.up))):
         rows = np.stack((unit(np.cross(ray, ctx.up)), -ctx.up))
         mat = np.column_stack((64 * rows, 31.5 - 64 * (rows @ center)))
         origins = center + np.column_stack((xx.ravel() - 31.5, yy.ravel() - 31.5)) @ rows / 64 - ray
@@ -568,3 +888,173 @@ def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region
         # must not turn a bilateral shell sideways.
         assert result.diagnostics.get("yaw_degrees", 0) % 180 == 0
     assert np.linalg.norm(apply(result.transform, pivot) - center) < 0.09
+
+
+def test_upper_axial_cap_traverse_trunk_crosses_branched_spine_to_neck(context, box):
+    from rigfit import Asset, Skeleton
+    from rigfit.stages._placement_geometry import upper_axial_cap
+
+    # spine_01 -> spine_02 -> spine_03 (with lateral arm branch) -> neck -> head
+    parents = [-1, 0, 1, 2, 2, 3, 4]
+    local = np.repeat(np.eye(4)[None], len(parents), axis=0)
+    local[:, :3, 3] = [
+        [0, 0, 0.0],
+        [0, 0, 0.20],
+        [0, 0, 0.20],
+        [0, 0, 0.15],
+        [0.25, 0, 0.02],
+        [0, 0, 0.12],
+        [0.25, 0, 0.0],
+    ]
+    names = ("spine_01", "spine_02", "spine_03", "neck", "clavicle", "head", "arm")
+    body = box((0, 0, 0.35), (0.4, 0.3, 0.8))
+    part = PartSpec("tunic", box(), mode="deformable", bones=("spine_01", "spine_02"))
+    ctx = context(Asset((body,), Skeleton(names, parents, local)), part)
+    ctx = replace(ctx, target=replace(ctx.target, points=body.vertices, axis=ctx.up))
+    assert upper_axial_cap(ctx) is None
+    assert upper_axial_cap(ctx, traverse_trunk=True) == pytest.approx(0.55)
+
+
+def test_opposite_views_center_straddling_part_in_depth(context, box):
+    from rigfit.core.bvh import Surface
+
+    body = box((0, 0, 0), (0.30, 0.90, 0.36))
+    # A straddling saddle wider than the body along X and longer along Y, shifted along Y.
+    saddle = join_meshes(
+        (
+            box((0, 0, 0.21), (0.36, 0.44, 0.06)),
+            box((-0.17, 0, 0.07), (0.04, 0.36, 0.22)),
+            box((0.17, 0, 0.07), (0.04, 0.36, 0.22)),
+        )
+    )
+    truth = saddle.with_vertices(saddle.vertices + [0.0, 0.18, 0.0])
+    part = PartSpec(
+        "saddle",
+        saddle,
+        mode="deformable",
+        anchor=(0, 0, 0.06),
+        source_forward=(0, -1, 0),
+        enclose=True,
+    )
+    ctx = context(body, part)
+    region = box((0, 0, 0.06), (0.30, 0.44, 0.30)).vertices
+    ctx = replace(ctx, target=Target(np.array([0, 0, 0.06]), region, ctx.up))
+    b_surf, s_surf = Surface(body), Surface(truth)
+    yy, xx = np.indices((64, 64))
+    views = []
+    for name, ray in (("left", np.array([1.0, 0.0, 0.0])), ("right", np.array([-1.0, 0.0, 0.0]))):
+        rows = np.stack((unit(np.cross(ray, ctx.up)), -ctx.up))
+        mat = np.column_stack((48 * rows, np.array([31.5, 31.5])))
+        origins = np.column_stack((xx.ravel() - 31.5, yy.ravel() - 31.5)) @ rows / 48 - 2 * ray
+        depth = s_surf.rays(origins, ray)
+        mask = (np.isfinite(depth) & (depth <= b_surf.rays(origins, ray) + 0.01)).reshape(64, 64)
+        views.append(View(name=name, projection=mat, direction=ray, mask=mask, visible_only=True))
+    obs = VisionResult(tuple(views), {v.name: {"status": "accepted"} for v in views})
+    result = P3().place(ctx, replace(part, views=tuple(views)), saddle, obs)
+    assert "fallback" not in result.diagnostics, result.diagnostics
+    assert set(result.diagnostics["views"]) == {"left", "right"}
+    center = result.mesh.vertices.mean(0)
+    assert abs(center[0]) < 0.04
+    assert center[1] == pytest.approx(0.18, abs=0.05)
+
+
+def test_coordinate_observations_drops_merged_duplicate_and_wires_occluder(context, box):
+    from rigfit.stages.vision import coordinate_observations
+
+    body = box((0, 0, 0), (0.6, 0.4, 1.0))
+    lower = PartSpec("tunic", box(), mode="deformable", anchor=(0, 0, -0.1), layer=0)
+    upper = PartSpec("cuirass", box(), mode="rigid", anchor=(0, 0, 0.15), over=("tunic",), layer=1)
+    side_part = PartSpec("pods", box(), mode="rigid", anchor=(0, 0, 0.42), layer=1)
+
+    ctx_lower = replace(
+        context(body, lower), target=Target(np.array([0, 0, -0.1]), box((0, 0, -0.1), (0.5, 0.3, 0.6)).vertices, np.array([0, 0, 1.0]))
+    )
+    ctx_upper = replace(
+        context(body, upper), target=Target(np.array([0, 0, 0.15]), box((0, 0, 0.15), (0.5, 0.3, 0.35)).vertices, np.array([0, 0, 1.0]))
+    )
+    ctx_side = replace(
+        context(body, side_part), target=Target(np.array([0, 0, 0.42]), box((0, 0, 0.42), (0.5, 0.2, 0.14)).vertices, np.array([0, 0, 1.0]))
+    )
+
+    rows = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+    proj = np.column_stack((48 * rows, np.array([32.0, 32.0])))
+    ray = np.array([0.0, 1.0, 0.0])
+
+    tunic_mask = np.zeros((64, 64), bool)
+    tunic_mask[34:54, 20:44] = True
+    cuirass_mask = np.zeros((64, 64), bool)
+    cuirass_mask[18:36, 20:44] = True
+    # Simulated merged profile mask: pods accidentally got cuirass's mask.
+    merged_mask = cuirass_mask.copy()
+
+    obs = {
+        "tunic": VisionResult(
+            (View("front", projection=proj, direction=ray, mask=tunic_mask, visible_only=True),),
+            {"front": {"status": "accepted"}},
+        ),
+        "cuirass": VisionResult(
+            (View("front", projection=proj, direction=ray, mask=cuirass_mask, visible_only=True),),
+            {"front": {"status": "accepted"}},
+        ),
+        "pods": VisionResult(
+            (View("front", projection=proj, direction=ray, mask=merged_mask, visible_only=True),),
+            {"front": {"status": "accepted"}},
+        ),
+    }
+    coordinated = coordinate_observations(
+        (lower, upper, side_part),
+        {"tunic": ctx_lower, "cuirass": ctx_upper, "pods": ctx_side},
+        obs,
+    )
+    # pods merged with cuirass (lower ROI overlap) -> dropped; cuirass kept.
+    assert [v.name for v in coordinated["cuirass"].views] == ["front"]
+    assert coordinated["pods"].views == ()
+    assert "merged with cuirass" in coordinated["pods"].diagnostics["front"]["reason"]
+    # tunic gets cuirass's mask automatically as its higher-layer occluder (minus overlap).
+    tunic_view = coordinated["tunic"].views[0]
+    assert tunic_view.occluder is not None
+    assert np.array_equal(tunic_view.occluder, cuirass_mask & ~tunic_mask)
+
+
+def test_single_view_keeps_straddling_part_centered_in_depth(context, box):
+    from rigfit.core.bvh import Surface
+
+    body = box((0, 0, 0), (0.30, 0.90, 0.36))
+    saddle = join_meshes(
+        (
+            box((0, 0, 0.21), (0.36, 0.44, 0.06)),
+            box((-0.17, 0, 0.07), (0.04, 0.36, 0.22)),
+            box((0.17, 0, 0.07), (0.04, 0.36, 0.22)),
+        )
+    )
+    truth = saddle.with_vertices(saddle.vertices + [0.0, 0.18, 0.0])
+    part = PartSpec(
+        "saddle",
+        saddle,
+        mode="rigid",
+        anchor=(0, 0, 0.06),
+        source_forward=(0, -1, 0),
+        enclose=False,
+    )
+    ctx = context(body, part)
+    region = box((0, 0, 0.06), (0.30, 0.44, 0.30)).vertices
+    ctx = replace(ctx, target=Target(np.array([0, 0, 0.06]), region, ctx.up))
+    b_surf, s_surf = Surface(body), Surface(truth)
+    yy, xx = np.indices((64, 64))
+    ray = np.array([1.0, 0.0, 0.0])
+    rows = np.stack((unit(np.cross(ray, ctx.up)), -ctx.up))
+    mat = np.column_stack((48 * rows, np.array([31.5, 31.5])))
+    origins = np.column_stack((xx.ravel() - 31.5, yy.ravel() - 31.5)) @ rows / 48 - 2 * ray
+    depth = s_surf.rays(origins, ray)
+    mask = (np.isfinite(depth) & (depth <= b_surf.rays(origins, ray) + 0.01)).reshape(64, 64)
+    view = View(name="left", projection=mat, direction=ray, mask=mask, visible_only=True)
+    obs = VisionResult((view,), {"left": {"status": "accepted"}})
+    result = P3().place(ctx, replace(part, views=(view,)), saddle, obs)
+    assert "fallback" not in result.diagnostics, result.diagnostics
+    assert "depth_shift_m" not in result.diagnostics
+    center = result.mesh.vertices.mean(0)
+    assert abs(center[0]) < 0.04
+    assert center[1] == pytest.approx(0.18, abs=0.05)
+
+
+

@@ -26,6 +26,7 @@ from rigfit.core.types import (
 )
 from rigfit.ports import Registry
 from rigfit.stages.qa import layer_stack, measure_shape, pose_stress
+from rigfit.stages.vision import coordinate_observations
 
 __all__ = ["RigFitPipeline", "fit"]
 
@@ -221,6 +222,45 @@ class RigFitPipeline:
         lined_shells = set()
         raw = {"base": body}
         raw_surfaces = [Surface(body)] if cfg.qa else []
+        ordered = list(_order(spec.parts))
+
+        def _part_target(part):
+            joint_hint = (
+                part.bone
+                or part.bones
+                or part.bone_chain
+                or part.region
+                or (isinstance(part.anchor, str) and part.anchor not in spec.sockets)
+            )
+            return adapter.target(
+                spec, part, rigged if joint_hint else body, asset.skeleton, palette
+            )
+
+        observations = {}
+        if getattr(placement, "view_count", None) != 0:
+            obs_contexts = {}
+            for part in ordered:
+                if part.preplaced or not part.views:
+                    continue
+                target = _part_target(part)
+                targets[part.name] = target
+                obs_ctx = StageContext(
+                    body,
+                    bind,
+                    asset.skeleton,
+                    palette,
+                    motion,
+                    tuple(lower),
+                    tuple(tuple(stack) for stack in posed),
+                    target,
+                    up,
+                    forward,
+                    cfg,
+                )
+                obs_contexts[part.name] = obs_ctx
+                observations[part.name] = vision.observe(obs_ctx, part)
+            if len(observations) > 1:
+                observations = coordinate_observations(ordered, obs_contexts, observations)
 
         def bind_layer(ctx, p, outcome):
             name = p.name
@@ -236,7 +276,7 @@ class RigFitPipeline:
             )
             return skins[name]
 
-        for part in _order(spec.parts):
+        for part in ordered:
             name = part.name
             if any(k != "base" and k not in skins for k in part.over):
                 placed = PlacementResult(
@@ -245,16 +285,7 @@ class RigFitPipeline:
             else:
                 src = self.read(part.mesh, codec=cfg.codec)
                 mesh = join_meshes(tuple(replace(m, skin=None) for m in src.meshes), name)
-                joint_hint = (
-                    part.bone
-                    or part.bones
-                    or part.bone_chain
-                    or part.region
-                    or (isinstance(part.anchor, str) and part.anchor not in spec.sockets)
-                )
-                target = adapter.target(
-                    spec, part, rigged if joint_hint else body, asset.skeleton, palette
-                )
+                target = targets.get(name) or _part_target(part)
                 targets[name] = target
                 yieldable = (
                     tuple(
@@ -281,11 +312,12 @@ class RigFitPipeline:
                     yieldable,
                     tuple(n for n in part.over if n in lined_shells),
                 )
-                obs = (
-                    VisionResult(())
-                    if getattr(placement, "view_count", None) == 0 or part.preplaced
-                    else vision.observe(ctx, part)
-                )
+                if getattr(placement, "view_count", None) == 0 or part.preplaced:
+                    obs = VisionResult(())
+                elif name in observations:
+                    obs = observations[name]
+                else:
+                    obs = vision.observe(ctx, part)
                 placed = placement.place(ctx, part, mesh, obs)
             places[name] = placed
             parts[name] = {"placement": placed.status, "diagnostics": dict(placed.diagnostics)}

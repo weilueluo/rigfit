@@ -110,7 +110,7 @@ When geometry alone leaves yaw or framing ambiguous, supply up to four cardinal 
 rigfit fit assembly.json -o fitted.glb --placement P3 --vision concept
 ```
 
-`P3` gates every view against the base silhouette and ROI before accepting a refinement. Views that fail the gate are dropped, and refinements that push a part's upper envelope more than 2.5% of base extent above the anatomical prior fall back to `P0`.
+`P3` gates observations against the foreground and target region. For a layered assembly, supply a per-view `occluder` mask for material covering the target. A concept-supported lift can exceed the geometric prior; registration still checks the rig's axial cap and the measured silhouette tops. To request hosted segmentation instead of color matching, select `--vision fal_sam3` with `FAL_API_KEY` set; this uploads the supplied concept images to fal.ai. See the [reference](reference.md#calibrated-observations) for prompts and caching.
 
 To supply local ONNX matting and box-detection weights instead of color matching:
 

@@ -55,7 +55,7 @@ def _perpendicular(axis):
     return np.stack((a, np.cross(axis, a)))
 
 
-def upper_axial_cap(ctx):
+def upper_axial_cap(ctx, *, traverse_trunk=False):
     """First upper continuation beyond the target with no lateral descendant branches."""
     target, sk, up = ctx.target, ctx.skeleton, ctx.up
     if target.joint is None or sk is None or abs(unit(target.axis) @ up) <= 0.6:
@@ -78,9 +78,12 @@ def upper_axial_cap(ctx):
         return rise > 0 and np.linalg.norm(delta - rise * direction) < 0.5 * rise
 
     caps = []
-    for p in included:
+    frontier = list(included)
+    seen = set(included)
+    while frontier:
+        p = frontier.pop(0)
         for c in children[p]:
-            if c in included or heights[c] <= above:
+            if c in seen or heights[c] <= above:
                 continue
             diff = heads[c] - heads[p]
             dz = diff @ up
@@ -111,6 +114,10 @@ def upper_axial_cap(ctx):
                 subtree.extend(children[d])
             else:
                 caps.append(heights[c])
+                continue
+            if traverse_trunk:
+                seen.add(c)
+                frontier.append(c)
     return float(min(caps)) if caps else None
 
 
