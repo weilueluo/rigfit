@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, gaussian_filter
 from scipy.spatial import ConvexHull, cKDTree
 from scipy.special import expit
 
@@ -168,11 +168,13 @@ class ConceptColorVision:
 
     def observe(self, context, part):
         palette = None
+        positive = None
         if part.exemplar is not None:
             colors = part.exemplar[_foreground(part.exemplar)]
             if len(colors):
                 colors = _lab(colors[:: max(1, len(colors) // 2048)])
                 palette = cKDTree(colors)
+                positive = _density(_color_bins(colors))
         views = []
         for v in part.views:
             if v.image is not None:
@@ -180,12 +182,41 @@ class ConceptColorVision:
                 mask = v.mask
                 if mask is None and palette is not None:
                     mask = np.zeros_like(fg)
-                    mask[fg] = palette.query(_lab(v.image[fg]))[0] <= 12  # ΔE, not RGB intensity
+                    if v.projection is None:
+                        calibration = v.base_foreground if v.base_foreground is not None else fg
+                        try:
+                            v = calibrate_cardinal(context, v, calibration)
+                        except ValueError:
+                            views.append(replace(v, foreground=fg, mask=mask))
+                            continue
+                    lab = _lab(v.image[fg])
+                    candidate = np.ones(len(lab), bool)
+                    roi = project_roi(context, v.projection, fg.shape)
+                    outside = ~roi[fg]
+                    if outside.sum() >= 12:
+                        bins = _color_bins(lab)
+                        # Common material/shadow colors are not discriminative. Learn a
+                        # background from off-target foreground, but classify the *whole*
+                        # foreground: an off-target concept can still fail the ROI gate.
+                        negative = _density(bins[outside])
+                        candidate = positive[bins] > negative[bins]
+                    candidate[candidate] = palette.query(lab[candidate])[0] <= 12
+                    mask[fg] = candidate
                 elif mask is None and v.base_foreground is not None:
                     mask = fg & ~v.base_foreground
                 v = replace(v, foreground=fg, mask=mask, visible_only=True)
             views.append(v)
         return PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
+
+
+def _color_bins(lab):
+    indices = np.floor((lab + [0, 128, 128]) / 8).astype(int).T
+    return np.ravel_multi_index(indices, (13, 32, 32), mode="clip")
+
+
+def _density(bins):
+    counts = np.bincount(bins, minlength=13 * 32 * 32).reshape(13, 32, 32)
+    return gaussian_filter(counts / len(bins), sigma=1.0, mode="constant").ravel()
 
 
 def _session(path):

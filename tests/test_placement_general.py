@@ -60,6 +60,26 @@ def test_cardinal_calibration_and_concept_roi(context, box):
     )
 
 
+def test_exemplar_shared_neutral_colors_do_not_label_the_entire_subject(context, box):
+    body = box(size=(2, 1, 3))
+    p = PartSpec("part", body)
+    ctx = context(body, p)
+    ctx = replace(ctx, target=Target(np.zeros(3), box(size=(0.6, 0.4, 0.7)).vertices, ctx.up))
+    fg = np.zeros((128, 128), bool)
+    fg[19:110, 34:95] = True
+    image = np.full((128, 128, 3), 255, np.uint8)
+    image[fg] = [70, 65, 60]
+    image[59:69, 59:69] = [120, 30, 65]
+    example = np.zeros((16, 16, 4), np.uint8)
+    example[2:14, 2:14] = [120, 30, 65, 255]
+    example[2:6, 2:14] = [70, 65, 60, 255]
+    obs = ConceptColorVision().observe(
+        ctx, replace(p, views=(View("front", image=image),), exemplar=example)
+    )
+    assert len(obs.views) == 1
+    np.testing.assert_array_equal(obs.views[0].mask, image[:, :, 0] == 120)
+
+
 @pytest.mark.parametrize("native_y_up", [False, True])
 def test_open_arch_uses_local_region_and_not_remote_high_surface(context, box, native_y_up):
     from rigfit import Asset, Skeleton
