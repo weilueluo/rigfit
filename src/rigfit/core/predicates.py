@@ -162,14 +162,14 @@ def _box_pairs(segments, triangles):
                     yield ei[ok], fi[ok]
 
 
-def _candidates(a, e, b):
+def _candidates(v, e, w, f):
     try:
         import ipctk
     except ImportError:
-        yield from _box_pairs(a.vertices[e], b.vertices[b.faces])
+        yield from _box_pairs(v[e], w[f])
     else:
         tree = ipctk.LBVH()
-        tree.build(np.vstack((a.vertices, b.vertices)), e, b.faces + len(a.vertices))
+        tree.build(np.vstack((v, w)), e, f + len(v))
         pairs = tree.detect_edge_face_candidates()
         for i in range(0, len(pairs), 8192):
             chunk = pairs[i : i + 8192]
@@ -178,12 +178,25 @@ def _candidates(a, e, b):
 
 def crossing_pairs(a: Mesh, source_edges, b: Mesh):
     """Yield matching edge and opposite face indices, one direction, including touches."""
-    if np.any(a.vertices.min(0) > b.vertices.max(0)) or np.any(
-        b.vertices.min(0) > a.vertices.max(0)
-    ):
+    if not len(source_edges) or not len(b.faces):
         return
-    for ei, fi in _candidates(a, source_edges, b):
-        ei, fi = np.asarray(ei), np.asarray(fi)
+    v, e, w, f = a.vertices, source_edges, b.vertices, b.faces
+    ev, fv = v[e], w[f]
+    el, eh, fl, fh = ev.min(1), ev.max(1), fv.min(1), fv.max(1)
+    ee = np.flatnonzero(((el <= fh.max(0)) & (eh >= fl.min(0))).all(1))
+    ff = np.flatnonzero(((fl <= eh.max(0)) & (fh >= el.min(0))).all(1))
+    if not len(ee) or not len(ff):
+        return
+    e, f = e[ee], f[ff]
+    # A localized contact patch should not build a BVH over the whole scene.
+    if e.size < len(v):
+        ids, inv = np.unique(e, return_inverse=True)
+        v, e = v[ids], inv.reshape(-1, 2)
+    if f.size < len(w):
+        ids, inv = np.unique(f, return_inverse=True)
+        w, f = w[ids], inv.reshape(-1, 3)
+    for ei, fi in _candidates(v, e, w, f):
+        ei, fi = ee[ei], ff[fi]
         hit = edge_triangle_intersection(a.vertices[source_edges[ei]], b.vertices[b.faces[fi]])
         if hit.any():
             yield ei[hit], fi[hit]

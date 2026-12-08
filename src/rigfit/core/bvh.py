@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
+from scipy import sparse
 from scipy.spatial import cKDTree
 
 from .topology import face_normals
@@ -115,6 +116,37 @@ class Surface:
             k = d.argmin()
             ids[i], bary[i] = candidates[k], b[k]
         return ids, bary
+
+    def closest_incident(self, points, owners) -> Closest:
+        """Nearest triangle in each owning vertex's star; preserve material-sheet identity."""
+        p = np.asarray(points, float).reshape(-1, 3)
+        owners = np.asarray(owners, int)
+        if owners.shape != (len(p),) or np.any(owners < 0) or np.any(owners >= len(self.xyz)):
+            raise ValueError("one valid material vertex is required per query")
+        f = self.mesh.faces
+        incident = sparse.csr_matrix(
+            (np.ones(f.size, bool), (f.ravel(), np.repeat(np.arange(len(f)), 3))),
+            shape=(len(self.xyz), len(f)),
+        )
+        starts = incident.indptr[owners]
+        counts = incident.indptr[owners + 1] - starts
+        if not counts.all():
+            raise ValueError("material vertex has no incident triangle")
+        q = (p - self.origin) / self.scale
+        ids, bary = np.empty(len(p), int), np.empty((len(p), 3))
+        for i in range(0, len(p), 8192):
+            n = counts[i : i + 8192]
+            row = np.repeat(np.arange(len(n)), n)
+            ptr = np.r_[0, np.cumsum(n)]
+            fi = incident.indices[np.arange(ptr[-1]) + (starts[i : i + len(n)] - ptr[:-1])[row]]
+            dist, weights = _nearest(self.tri[fi], q[i + row])
+            best = np.minimum.reduceat(dist, ptr[:-1])
+            j = np.minimum.reduceat(
+                np.where(dist == best[row], np.arange(len(fi)), len(fi)), ptr[:-1]
+            )
+            ids[i : i + len(n)], bary[i : i + len(n)] = fi[j], weights[j]
+        xyz = np.einsum("ni,nij->nj", bary, self.mesh.vertices[f[ids]])
+        return Closest(xyz, self.normals[ids], ids, bary)
 
     def signed_distance(self, points, *, closest=None):
         """Negative iff oriented winding exceeds 1/2, including nested shells."""
