@@ -18,7 +18,7 @@ An explicit `View.projection` is a `2 × 4` orthographic projection from solver 
 
 `PartSpec.views` accepts up to four views. `mask`, `foreground`, `base_foreground` (optional undressed silhouette for calibration) and `image` are local paths in a manifest. A mask uses alpha if present, otherwise luminance. A precomputed mask with an explicit projection does not require a separate foreground. `visible_only: true` scores the mask against triangles visible in front of lower layers. The gate rejects masks covering more than 70% of foreground, retaining less than 55% within the projected region, or too small to resolve. All accepted pixels are clipped to both foreground and ROI.
 
-`--vision concept` accepts an optional isolated `PartSpec.exemplar` (RGB/RGBA, local image path in a manifest). It matches dressed foreground to exemplar colors by CIE ΔE76 without model weights. Alpha or a contrasting border background supplies the matte. Without an exemplar it can use a supplied mask or changes against `base_foreground`; a dressed image alone is not a segmentation label.
+`--vision concept` accepts an optional isolated `PartSpec.exemplar` (RGB/RGBA, local image path in a manifest). It matches dressed foreground by CIE ΔE76 and contrasts the exemplar's color density with off-target foreground, so neutral highlights or shadows shared with the body are not sufficient evidence. The resulting proposal is gated before any clipping. Alpha or a contrasting border background supplies the matte. Without an exemplar it can use a supplied mask or changes against `base_foreground`; a dressed image alone is not a segmentation label.
 
 `P1` searches within a regional depth interval along the ray. `P2` prefers the most orthogonal pair, front/left when tied; `P3` can use all four. Gated-out views are omitted. Ambiguous depth, a pose outside the target neighborhood or a conflicting silhouette falls back to the geometric prior with diagnostics. Explicitly requesting an image solver with no observations supplied at all still returns `needs_hint`.
 
@@ -32,7 +32,13 @@ rigfit fit assembly.json -o fit.glb --placement P1 --vision onnx --vision-option
 
 ## Contact, weights and visibility
 
-Physical distances used by stages are fractions of the base extent, its longest axis-aligned bounding-box side. `gap_ratio` defaults to 0.0015. `contact_iterations` caps `S2` iterations. `S2` fits vertex clearance constraints; edge-only intersections can remain. Read the QA crossing and containment counts even when its vertex residual is zero.
+Physical distances are fractions of the base extent (longest bounding-box side); `gap_ratio` defaults to 0.0015. `S5` welds at `1e-6` of the placed part extent and scatters positions back to the original split indices. Textures, UVs and exported triangles are not decimated. Each subsequent part sees the welded **fitted** lower layers, not their raw or display geometry.
+
+* Rigid instances (`rigid`, `paired_rigid`, `single_boot`, `hinge`, `socket`, `cap`) get a proper rotation of at most 15°, a uniform scale in `[0.95, 1.25]`, and a region-bounded translation. The translation limit is `max(0.06 × base extent, 2.2 × initial penetration)`. Socket and hinge translations are fixed. The objective includes vertices, edge midpoints, centroids and material witnesses from exact crossings; a weak attraction re-seats a clear floating part within the same bounds.
+* Other modes use local/global ARAP with persistent unilateral multipliers, adaptive anchors and soft edge-length limits. A graph-distance envelope seeds coherent contact displacements, so nearby folds need not choose opposite nearest exits. Explicit `(outer, inner)` wall pairs share outer material degrees of freedom and transport their thickness vectors. Inference is conservative: only close, mutual, opposed, non-edge neighbors qualify. Declare pairs for differently tessellated walls. Beyond 25,000 welded faces the solver targets 12,000 proxy triangles using boundary-preserving, link-checked collapses per component. Protected features can prevent reaching the exact budget. Rest offsets from the nearest proxy triangles on the same material sheet are transported in interpolated orthonormal frames; collapse ancestry distinguishes overlapping folds.
+* A maximum of four local polish sweeps covers still-violating stencils, exact bidirectional crossing witnesses and neighboring vertices. If IPC is present, at most 48 point/triangle trajectory tests audit a moving patch in the first sweep. This is not global CCD or a self-collision certificate.
+
+`contact_iterations` bounds the rigid/local-global iterations, not the four polish sweeps. `initial_crossings` is measured on the welded part; `rest_crossings` uses its exported split indices against welded obstacles. `max_violation_m` includes vertices, edge midpoints and face centroids. Infeasible contact can retain intersections or high material strain: inspect `converged`, shape QA and the exact stack audit. `S2`, used automatically without Open3D (or without the decimator on a dense deformable), only solves vertex clearance. IPC itself is optional.
 
 The fit report retains each solver's JSON-compatible `contact_diagnostics`, iteration count and maximum clearance violation. Returning `ContactReport(..., diagnostics={"needs_hint": True, ...})` blocks binding of that part, skips dependent layers, and suppresses assembly export. Unresolved crossings and clearance residuals are measurements; they do not imply a certificate of feasibility.
 
@@ -46,7 +52,7 @@ Weights are pruned to `influences=4` or `8` before unposing. Largest remainders 
 
 ## Measurements
 
-`FitResult.report.parts[name]["shape"]` compares the placed split vertices against the fitted vertices. Distances are millimetres; edge strains and displacement efficiency are ratios. `bbox_growth_pct` is a percentage. A zero reference span that grows into a new dimension has no percentage and is reported as `null`. Seam groups are derived from raw vertices. Rigid coherence compares component centers after one proper rotation; wall shear transports thickness vectors using local surface rotations.
+`FitResult.report.parts[name]["shape"]` compares the placed split vertices against the fitted vertices. Distances are millimetres; edge strains and displacement efficiency are ratios. `bbox_growth_pct` is a percentage. A zero reference span that grows into a new dimension has no percentage and is reported as `null`. Seam groups are derived from raw vertices. `rigid_edge_strain_p99` includes uniform scale; `rigid_shear_p99` and `intra_instance_residual_p99_mm` remove one best proper similarity per rigid instance. Rigid coherence compares component centers after one proper rotation; wall shear transports thickness vectors using local surface rotations.
 
 `report.qa["fitted"]` covers every inner/outer pair. `raw_crossings` counts closed-set edge/opposite-face pairs in both directions. `perturbed_crossings` offsets the outer mesh by `1e-8` of the pair extent along a fixed oblique direction; it diagnoses coincident contacts and never replaces the raw count. Penetration p99 uses only positive inside-vertex depths; oriented generalized winding above 0.5 defines inside. A swallowed welded component can have zero crossings. `clear_at_sample` requires at least one pair, no raw crossings, no penetrating vertices and no swallowed components.
 
@@ -79,7 +85,7 @@ To publish a plugin, declare a class with a no-argument constructor, or an insta
 audit = "my_solver:ContactAudit"
 ```
 
-`Registry` reads entry-point metadata without importing the plugins, then loads a selected implementation. Local registration takes precedence. An ambiguous installed name is an error. The seven groups are `rigfit.codecs`, `rigfit.presets`, `rigfit.vision_providers`, `rigfit.placement_solvers`, `rigfit.contact_solvers`, `rigfit.weight_solvers` and `rigfit.culling_solvers`. `S5` loads `rigfit.stages.contact_s5.S5` on demand, or accepts a local override registered as `"S5"`. Its absence raises `PluginUnavailable`.
+`Registry` reads entry-point metadata without importing the plugins, then loads a selected implementation. Local registration takes precedence. An ambiguous installed name is an error. The seven groups are `rigfit.codecs`, `rigfit.presets`, `rigfit.vision_providers`, `rigfit.placement_solvers`, `rigfit.contact_solvers`, `rigfit.weight_solvers` and `rigfit.culling_solvers`. Both `S5` and `s5` select the in-tree solver. Register a local override under the spelling selected by your config.
 
 ## Format limits
 
@@ -96,7 +102,7 @@ Each package below has an `__init__.py`. `rigfit/py.typed` is included in the wh
 | `rigfit.ports` | `protocols`, `registry` |
 | `rigfit.codecs` | `gltf`, `_gltf_buffers`, `obj_stl`, `spec_io`; `assembly.schema.json` |
 | `rigfit.presets` | `base`, `generic`, `humanoid`, `quadruped` |
-| `rigfit.stages` | `placement`, `contact`, `skinning`, `culling`, `vision`, `qa` |
+| `rigfit.stages` | `placement`, `contact`, `contact_s5`, `skinning`, `culling`, `vision`, `qa` |
 | `rigfit.pipeline` | `engine` |
 | `rigfit.cli` | `main` |
 
