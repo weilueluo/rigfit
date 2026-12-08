@@ -16,7 +16,7 @@ from rigfit.core.types import ContactReport
 from ._contact_geometry import Field, carrier, lift, signed_at, wall_pairs
 from ._contact_proxy import proxy
 from ._contact_rigid import fit_rigid
-from ._contact_support import strain_guard, warm_start
+from ._contact_support import _strain_limit, warm_start
 from .contact import S2, _rotations
 
 __all__ = ["S5"]
@@ -78,27 +78,6 @@ class _Samples:
         return need, n
 
 
-def _strain_limit(rest, x, e, repeats=2):
-    a, b = e.T
-    length = np.linalg.norm(rest[a] - rest[b], axis=1)
-    median = max(np.median(length), np.finfo(float).tiny)
-    weights = median / np.maximum(length, 0.1 * median)
-    degree = np.maximum(1e-12, np.bincount(e.ravel(), np.repeat(weights, 2), minlength=len(x)))[
-        :, None
-    ]
-    for _ in range(repeats):
-        delta = x[a] - x[b]
-        dist = np.linalg.norm(delta, axis=1)
-        corr = (weights * (dist - np.clip(dist, 0.85 * length, 1.25 * length)))[:, None] * unit(
-            delta
-        )
-        move = np.zeros_like(x)
-        np.add.at(move, a, -corr)
-        np.add.at(move, b, corr)
-        x += 0.5 * move / degree
-    return x
-
-
 def _elastic(field, rest, f, gap, iterations, tolerance):
     x = warm_start(field, rest, f, gap)
     samples = _Samples(x, f)
@@ -127,7 +106,8 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
             return x, step
         active = need + dual > 0
         p = samples.matrix[active]
-        band = np.asarray(p.T @ np.ones(active.sum())).ravel() > 0
+        support = np.asarray(p.sum(0)).ravel()
+        band = support > 0
         band |= need[: len(x)] >= -2 * gap
         anchor = np.where(band, 0.12, 3.0)
         rot = _rotations(rest, x, e, stiffness)
@@ -146,7 +126,7 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
         rhs += rho * (p.T @ (q + field.support(q, push, gap.min())))
         lhs = lap + sparse.diags(anchor) + rho * (p.T @ p)
         trial = spsolve(lhs.tocsc(), rhs)
-        x = _strain_limit(rest, x + _limited(trial - x, trust), e, repeats=4)
+        x = _strain_limit(rest, x + _limited(trial - x, trust), e, repeats=4, support=support)
         next_rho = min(64.0, 1.3 * rho)
         dual = (rho / next_rho) * np.maximum(0, dual + need)
         rho = next_rho
@@ -279,15 +259,18 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
         neighborhood = np.any(move != 0, axis=1)
         patch_edges = samples.e[neighborhood[samples.e].any(1)]
         if len(patch_edges):
-            new = _strain_limit(rest, new, patch_edges, repeats=6)
+            new = _strain_limit(rest, new, patch_edges, repeats=6, support=mass)
         if sweep >= 2 and len(goals):
             # Smoothing a sharp fold can undo its entire unilateral move.
             # Restore only the missing normal displacement on active stencils;
             # leave tangential smoothing and all remote vertices intact.
             direction = unit(goals)
             weight = np.asarray(p.sum(0)).ravel()
+            progress = np.einsum("ni,ni->n", p @ (new - x), direction)
+            reserve = np.maximum(0.15 * (p @ radius).ravel(), 0.25 * np.maximum(progress, 0))
             for _ in range(3):
                 deficit = np.maximum(0, np.einsum("ni,ni->n", goals - p @ (new - x), direction))
+                deficit = np.minimum(deficit, reserve)
                 new += (p.T @ (deficit[:, None] * direction)) / np.maximum(weight[:, None], 1e-12)
         if len(walls):
             cr, cf, mapping, off, rep = carrier_data
@@ -295,9 +278,7 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
             a, b = walls.T
             inner = np.linalg.norm(move[b], axis=1) > np.linalg.norm(move[a], axis=1)
             outer[mapping[a[inner]]] = x[a[inner]] + move[b[inner]]
-            _restore_walls(new, strain_guard(cr, outer, edges(cf)), cr, cf, mapping, off)
-        else:
-            new = strain_guard(rest, new, samples.e)
+            _restore_walls(new, outer, cr, cf, mapping, off)
         active = np.any(new != x, axis=1)
         active |= (adj @ active.astype(float)) > 0
         x = new
@@ -388,10 +369,7 @@ class S5:
             e = edges(w.faces)
             info["initial_crossings"] = field.audit(x, w.faces, e)[0]
             y, steps = _elastic(field, pv, pf, pg + gap, n_iter, tol)
-            y = strain_guard(pv, y, edges(pf))
             outer = lift(pv, y, pf, cr, owner) if coarse else y
-            if coarse:
-                outer = strain_guard(cr, outer, edges(cf))
             off = w.vertices - cr[mapping]
             rep = (
                 np.arange(len(cr))

@@ -185,6 +185,30 @@ def test_forward_support_does_not_jump_to_a_disconnected_wall(context, box):
     np.testing.assert_allclose(_support_height(field, p, d, 0.22, 0.002), [0.013, 0], atol=1e-7)
 
 
+def test_pinched_sleeve_warm_start_relieves_depth_without_splaying(context, cylinder):
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_support import warm_start
+
+    n = 36
+    angle = 2 * np.pi * np.arange(n) / n
+    z = np.linspace(-0.56, 0.56, 23)
+    radius = 0.28 - 0.12 * np.exp(-((z / 0.17) ** 2))
+    rings = radius[:, None, None] * np.c_[np.cos(angle), np.sin(angle)]
+    v = np.c_[rings.reshape(-1, 2), np.repeat(z, n)]
+    rows = np.arange(len(v)).reshape(-1, n)[:-1]
+    a, b = rows.ravel(), np.roll(rows, -1, axis=1).ravel()
+    f = np.vstack((np.c_[a, b, b + n], np.c_[a, b + n, a + n]))
+    body = cylinder(radius=0.22, height=0.78, n=n)
+    field = Field((body,), context(body, PartSpec("sheet", Mesh(v, f))).target)
+    x = warm_start(field, v, f, np.full(len(v), 0.002))
+
+    i, j = edges(f).T
+    strain = np.linalg.norm(x[i] - x[j], axis=1) / np.linalg.norm(v[i] - v[j], axis=1) - 1
+    assert field.sample(x)[0].min() > 0.4 * field.sample(v)[0].min()
+    assert np.quantile(abs(strain), 0.95) < 0.35
+    assert (np.ptp(x, axis=0) / np.ptp(v, axis=0)).max() < 1.12
+
+
 def test_clearance_audit_finds_depth_between_clear_vertices(context, box):
     from rigfit.stages._contact_geometry import Field
 
@@ -198,40 +222,23 @@ def test_clearance_audit_finds_depth_between_clear_vertices(context, box):
     assert expected > 0 and field.max_violation(x, e, strip.faces, 0.002) == pytest.approx(expected)
 
 
-def test_local_strain_guard_preserves_remote_anchors_and_coherent_motion():
-    from rigfit.stages._contact_support import strain_guard
+def test_local_polish_does_not_pull_cleared_cloth_back_inside(context, box):
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages.contact_s5 import _polish
 
-    part = _patch(19, lambda x, y: 0 * x)
-    rest = part.vertices
-    e = edges(part.faces)
-    proposed = rest.copy()
-    near = (np.abs(rest[:, :2]) < 0.24).all(1)
-    proposed[near, 2] += 0.05
-    proposed[len(rest) // 2, 2] += 0.18
-    x = strain_guard(rest, proposed, e)
-    assert 0 < (x - rest)[len(x) // 2, 2] < 0.05
-    np.testing.assert_array_equal(x[~near], rest[~near])
-    ratio = np.linalg.norm(x[e[:, 0]] - x[e[:, 1]], axis=1) / np.linalg.norm(
-        rest[e[:, 0]] - rest[e[:, 1]], axis=1
+    cloth = _patch(31, lambda x, y: 0.47 + 0 * x)
+    body = box(size=(2, 2, 1))
+    field = Field((body,), context(body, PartSpec("sheet", cloth)).target)
+    posed = cloth.vertices + [0, 0, 0.035]
+    middle = len(posed) // 2
+    posed[middle] += [0.13, 0, -0.02]
+    far = cloth.vertices[:, 0] < -0.4
+    stats = dict(polish_sweeps=0, ccd_tests=0, ccd_hits=0)
+    out = _polish(field, cloth.vertices, posed, cloth.faces, 0.002, (), None, 1e-6, stats)
+    assert (
+        0 < stats["pre_polish_crossings"] and count_crossings(cloth.with_vertices(out), body) == 0
     )
-    assert ratio.min() >= 0.85 and ratio.max() <= 1.25
-    np.testing.assert_array_equal(strain_guard(rest, rest + [0, 0, 0.2], e), rest + [0, 0, 0.2])
-
-
-def test_strain_on_one_sheet_does_not_suppress_isometric_bending_on_another():
-    from rigfit.core.transforms import so3_exp
-    from rigfit.stages._contact_support import strain_guard
-
-    patch = _patch(9, lambda x, y: 0 * x)
-    n = len(patch.vertices)
-    x = np.vstack((patch.vertices, patch.vertices + [0, 0, 0.3]))
-    f = np.vstack((patch.faces, patch.faces + n))
-    trial = x.copy()
-    trial[0] += [0.2, 0.3, 0.1]
-    trial[n:] = x[n:] @ so3_exp([0.6, 0.1, 0]).T
-    out = strain_guard(x, trial, edges(f))
-    assert np.linalg.norm(out[0] - x[0]) < np.linalg.norm(trial[0] - x[0])
-    np.testing.assert_allclose(out[n:], trial[n:], atol=1e-14)
+    np.testing.assert_array_equal(out[far], posed[far])
 
 
 def test_unresolvable_rigid_contact_cannot_eject_an_attachment(context, box):

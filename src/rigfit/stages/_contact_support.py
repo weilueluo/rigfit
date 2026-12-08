@@ -3,10 +3,64 @@
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.linalg import factorized
 
 from rigfit.core.topology import edges, unit
 
 from ._contact_geometry import contact_sample
+
+
+def _strain_limit(rest, x, e, repeats=2, support=None):
+    """Project material edge lengths without damping translations or pinning cloth to rest.
+
+    Split the proximal problem into independent length-band projections and a
+    sparse compatibility solve. Corrections are differences from the *proposed*
+    pose. A disconnected clear panel or an isometric fold has zero right-hand side.
+    """
+    a, b = e.T
+    fiber = rest[a] - rest[b]
+    length = np.linalg.norm(fiber, axis=1)
+    desired = x[a] - x[b]
+    lo, hi = 0.85 * length, 1.25 * length
+    dist = np.linalg.norm(desired, axis=1)
+    if not ((dist < lo) | (dist > hi)).any():
+        return x
+
+    positive = length[length > 0]
+    if not len(positive):
+        return x
+    spacing = np.median(positive)
+    travel = np.linalg.norm(x - rest, axis=1)
+    reach = max(spacing, np.quantile(travel[travel > 0], 0.95))
+    weight = (reach / np.maximum(length, max(0.1 * spacing, np.finfo(float).tiny))) ** 2
+    degree = np.bincount(e.ravel(), np.repeat(weight, 2), minlength=len(x))
+    adj = sparse.csr_matrix((np.tile(weight, 2), (np.r_[a, b], np.r_[b, a])), shape=(len(x),) * 2)
+    fidelity = 1.0
+    if support is not None:
+        # A mutually compatible contact patch should not be smoothed back into
+        # its collider. A large, incompatible target is not a hard pin.
+        compliance = np.minimum(1, 0.25 * length / np.maximum(abs(dist - length), 1e-12 * spacing))
+        mean = np.bincount(e.ravel(), np.repeat(compliance, 2), minlength=len(x))
+        count = np.bincount(e.ravel(), minlength=len(x))
+        fidelity += np.minimum(support, count) * (mean / np.maximum(1, count)) ** 2
+    solve = factorized((sparse.diags(fidelity + degree) - adj).tocsc())
+    current, dual = desired, np.zeros_like(desired)
+    for _ in range(repeats):
+        trial = current + dual
+        norm = np.linalg.norm(trial, axis=1)
+        bad = (norm < lo) | (norm > hi)
+        target = trial.copy()
+        direction = unit(trial[bad])
+        direction[norm[bad] == 0] = unit(fiber[bad][norm[bad] == 0])
+        target[bad] = np.clip(norm[bad], lo[bad], hi[bad])[:, None] * direction
+        error = (target - dual - desired) * weight[:, None]
+        rhs = np.zeros_like(x)
+        np.add.at(rhs, a, error)
+        np.add.at(rhs, b, -error)
+        correction = solve(rhs)
+        current = desired + correction[a] - correction[b]
+        dual += current - target
+    return x + correction
 
 
 def _envelope(n, e, lengths, ids, heights):
@@ -22,52 +76,6 @@ def _envelope(n, e, lengths, ids, heights):
     )
     distance = dijkstra(graph, indices=n, directed=True, limit=peak)[:n]
     return np.maximum(0.0, peak - distance)
-
-
-def strain_guard(rest, x, e):
-    """Attenuate actual edge strain; allow isometric bending and preserve untouched material."""
-    a, b = e.T
-    p = rest[a] - rest[b]
-    displacement = x - rest
-    q = displacement[a] - displacement[b]
-    ll = np.einsum("ni,ni->n", p, p)
-    pq = np.einsum("ni,ni->n", p, q)
-    qq = np.einsum("ni,ni->n", q, q)
-    final = ll + 2 * pq + qq
-    if not np.any((final < 0.85**2 * ll) | (final > 1.25**2 * ll)):
-        return x
-
-    # For equal endpoint attenuation t, |p+t*q|² is a scalar quadratic.
-    # Find the first positive crossing of either inner bound. Reserve 5%
-    # of each edge length for *differences* between endpoint attenuations.
-    stretch, shrink = (1.20**2 - 1) * ll, (1 - 0.90**2) * ll
-    den = np.sqrt(pq**2 + qq * stretch) + pq
-    cap = np.minimum(1, np.divide(stretch, den, out=np.ones_like(ll), where=den > 0))
-    cap[(ll == 0) & (qq > 0)] = 0
-    disc = pq**2 - qq * shrink
-    compress = (pq < 0) & (disc > 0)
-    cap[compress] = np.minimum(
-        cap[compress], shrink[compress] / (np.sqrt(disc[compress]) - pq[compress])
-    )
-    n = len(x)
-    local = np.ones(n)
-    np.minimum.at(local, a, cap)
-    np.minimum.at(local, b, cap)
-    ids = np.flatnonzero(local < 1)
-    speed = np.linalg.norm(displacement, axis=1)
-    speed = np.maximum(speed[a], speed[b])
-    budget = np.divide(0.05 * np.sqrt(ll), speed, out=np.ones_like(ll), where=speed > 0)
-    # The greatest graph-Lipschitz minorant of the safe local factors keeps
-    # |t_a-t_b| * max(|u_a|, |u_b|) within that reserved edge budget.
-    graph = sparse.csr_matrix(
-        (np.r_[budget, budget, local[ids]], (np.r_[a, b, np.full(len(ids), n)], np.r_[b, a, ids])),
-        shape=(n + 1, n + 1),
-    )
-    factor = np.minimum(1.0, dijkstra(graph, indices=n, directed=True, limit=1.0)[:n])
-    reduced = factor < 1
-    out = x.copy()
-    out[reduced] = rest[reduced] + factor[reduced, None] * displacement[reduced]
-    return out
 
 
 def _support_height(field, p, d, reach, gap, samples=None):
@@ -115,7 +123,7 @@ def warm_start(field, rest, faces, gap):
     preferred = unit(np.average(normals[ids], weights=need[ids], axis=0))
     basis = np.linalg.svd(rest - rest.mean(0), full_matrices=False)[2]
     basis *= np.where(basis[np.arange(len(basis)), abs(basis).argmax(1)] < 0, -1, 1)[:, None]
-    candidates = [preferred, unit(rel.mean(0)), *basis, *-basis, radial]
+    candidates = [preferred, unit(rel.mean(0)), *basis, *-basis, radial, normals]
     samples = [contact_sample(s, rest[ids])[:2] for s in field.surfaces]
 
     # Score the deepest contact as well as its measure. A candidate cannot
@@ -133,11 +141,16 @@ def warm_start(field, rest, faces, gap):
         move = np.any(offset != 0, axis=1)
         if not move.any():
             continue
-        candidate = rest + offset
+        candidate = _strain_limit(rest, rest + offset, e, repeats=4)
+        offset = candidate - rest
+        move = np.any(offset != 0, axis=1)
         residual = need.copy()
         residual[move] = np.maximum(0, gap[move] - field.ordered_sample(candidate[move])[0])
         change = np.linalg.norm(candidate[e[:, 0]] - candidate[e[:, 1]], axis=1) - length
-        cost = energy(residual) + 0.0025 * np.mean(offset * offset) + np.mean(change * change)
+        strain = change / np.maximum(length, np.finfo(float).tiny)
+        cost = (
+            energy(residual) + 0.25 * np.mean(offset * offset) + np.mean((need.max() * strain) ** 2)
+        )
         if cost < best_cost:
             best_cost, best = cost, candidate
     return best
