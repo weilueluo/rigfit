@@ -1,0 +1,39 @@
+name: tests
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: lint-imports
+      - name: Run tests and save the skin/material round trip
+        env:
+          RIGFIT_VALIDATION_SAMPLE: build/validation.glb
+        run: |
+          mkdir -p build
+          pytest -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --prefix build/validator --ignore-scripts gltf-validator@2.0.0-dev.3.10
+      - name: Validate GLB with Khronos
+        run: |
+          node <<'JS'
+          const fs = require('node:fs');
+          const validator = require('./build/validator/node_modules/gltf-validator');
+          validator.validateBytes(new Uint8Array(fs.readFileSync('build/validation.glb')))
+            .then(r => { console.log(r.issues); process.exitCode = Number(r.issues.numErrors + r.issues.numWarnings > 0); })
+            .catch(e => { console.error(e); process.exitCode = 1; });
+          JS

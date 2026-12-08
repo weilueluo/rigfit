@@ -13,7 +13,9 @@ forbidden_modules =
     rigfit.stages
     rigfit.pipeline
     rigfit.cli
+    bridges
     rigfit_blender
+    rigfit_unreal_import
     unreal
     bpy
     torch
@@ -59,3 +61,20 @@ forbidden_modules =
     rigfit.stages
     rigfit.pipeline
     rigfit.cli
+
+[importlinter:contract:hosts]
+name = Host bridges and excluded numerical runtimes stay outside rigfit
+type = forbidden
+source_modules = rigfit
+forbidden_modules =
+    bridges
+    rigfit_blender
+    rigfit_unreal_import
+    bpy
+    unreal
+    igl
+    torch
+    cv2
+    pymeshfix
+    ultralytics
+    pyamg
