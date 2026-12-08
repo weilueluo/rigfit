@@ -179,7 +179,10 @@ def test_long_enclosure_stays_coaxial_and_collar_remains_at_attachment(context, 
     assert np.quantile(v[:, 2], 0.90) == pytest.approx(target.vertices[:, 2].max(), abs=0.03)
 
 
-def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region(context, box):
+@pytest.mark.parametrize("observed_yaw", [180, 90])
+def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region(
+    context, box, observed_yaw
+):
     from rigfit.core.bvh import Surface
     from rigfit.core.transforms import apply
 
@@ -193,7 +196,7 @@ def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region
     old = P0().place(ctx, part, raw, VisionResult(()))
     pivot = (raw.vertices.max(0) + raw.vertices.min(0)) / 2
     center = apply(old.transform, pivot)
-    yaw = so3_exp(np.pi * ctx.up)
+    yaw = so3_exp(np.deg2rad(observed_yaw) * ctx.up)
     expected = raw.with_vertices((old.mesh.vertices - center) @ yaw.T + center)
     body, surface = Surface(ctx.body), Surface(expected)
     yy, xx = np.indices((64, 64))
@@ -208,7 +211,12 @@ def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region
         views.append(View(name=name, projection=mat, direction=ray, mask=mask, visible_only=True))
     obs = VisionResult(tuple(views), {v.name: {"evidence": "positive support"} for v in views})
     result = P3().place(ctx, replace(part, views=tuple(views)), raw, obs)
-    assert result.diagnostics["registration"] == "refined"
-    assert abs(result.diagnostics["yaw_degrees"]) == 180
-    assert max(result.diagnostics["color_coverage"]) > 0.9
+    if observed_yaw == 180:
+        assert result.diagnostics["registration"] == "refined"
+        assert abs(result.diagnostics["yaw_degrees"]) == 180
+        assert max(result.diagnostics["color_coverage"]) > 0.9
+    else:
+        # A partial mask which contradicts a clear material symmetry plane
+        # must not turn a bilateral shell sideways.
+        assert result.diagnostics.get("yaw_degrees", 0) % 180 == 0
     assert np.linalg.norm(apply(result.transform, pivot) - center) < 0.09

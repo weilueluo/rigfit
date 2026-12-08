@@ -103,6 +103,16 @@ def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
     normal = unit(center - region_center)
     locked = labels is not None or part.mode in ("single_boot", "hinge", "socket")
     yaw_options = (0,) if locked or part.source_forward is not None else (0, 1, 2, 3)
+    if len(yaw_options) == 4:
+        # A partial color patch cannot disambiguate yaw by destroying a
+        # well-resolved anatomical mirror plane. Front/back remains observable.
+        error = []
+        for axis in (unit(np.cross(ctx.up, ctx.forward)), ctx.forward):
+            mirror_points = points - 2 * ((points - center) @ axis)[:, None] * axis
+            distance = np.linalg.norm(mirror_points - surface.closest(mirror_points).points, axis=1)
+            error.append(np.quantile(distance, 0.85) / m.extent)
+        if error[0] < 0.015 and error[1] > max(0.03, 3 * error[0]):
+            yaw_options = (0, 2)
     cache = {}
 
     def evaluate(yaw, s, shift):
