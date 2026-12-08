@@ -1,8 +1,8 @@
 # Benchmarks
 
-Measured results for `rigfit` (`8d78409`, CPU only, zero per-subject tuning) across three dense multi-part Tripo H3.5 PBR assemblies and seven public CC0 multi-species rigs.
+Measured results for `rigfit` (`8d78409`, CPU only, zero per-subject tuning) across three dense multi-part Tripo H3.5 PBR assemblies (humanoid, quadruped, and mech).
 
-All rest and pose crossings are measured with exact closed-set bidirectional edge/triangle predicates against the **unculled** base mesh (`result.reference`). Every display GLB and unculled reference GLB (52 exports total) passed Khronos `glTF-Validator` with 0 errors and verified original skeleton, inverse-bind matrix, and animation-track equivalence (`<1e-6`).
+All rest and pose crossings are measured with exact closed-set bidirectional edge/triangle predicates against the **unculled** base mesh (`result.reference`). Every display GLB and unculled reference GLB (24 exports total) passed Khronos `glTF-Validator` with 0 errors and verified original skeleton, inverse-bind matrix, and animation-track equivalence (`<1e-6`).
 
 ## Tripo H3.5 visual comparisons
 
@@ -63,22 +63,6 @@ On 77k-vertex Tripo parts executed across 4 concurrent single-threaded Python ba
 | Ranger (4 parts) | 5.0 | 519.3 | 115.6 | 11.1 | 651.0 |
 | Warhorse (3 parts) | 3.7 | 215.1 | 161.9 | 13.2 | 393.9 |
 | Mech (3 parts) | 3.4 | 451.8 | 24.4 | 7.8 | 487.3 |
-
-## Multi-species CC0 benchmark (7 assemblies)
-
-All seven public CC0 assemblies ran with the `generic` preset and identical default config (`P0 + S5 + W2 + C2`). `rigfit` reduced rest crossings versus raw placement on **7/7** assemblies (and **10/10** across both suites).
-
-![Multi-species CC0 showcase comparing raw placement and rigfit default across winged dragon, quadruped warhorse, custom-rig mech, and static modular prop](img/multispecies.jpg)
-
-| Assembly | Rig type | Parts | Raw hits | Default hits | Seam tear mm | glTF errors | Stage s (raw / default) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `pair01_humanoid_apose_layered` | Humanoid A-pose | 6 | 10,472 | 4,601 | 0.000 | 0 | 3.7 / 68.8 |
-| `pair02_humanoid_tpose_armor` | Humanoid T-pose | 5 | 10,239 | 2,513 | 0.000 | 0 | 3.2 / 115.6 |
-| `pair03_chibi_vrm_stylized` | Stylized chibi | 4 | 9,708 | 5,818 | 0.000 | 0 | 2.7 / 194.8 |
-| `pair04_quadruped_warhorse` | Quadruped horse | 4 | 5,569 | 1,141 | 0.000 | 0 | 0.8 / 32.6 |
-| `pair05_dragon_winged_harness` | Hexapodal winged drake | 4 | 3,436 | 1,459 | 0.000 | 0 | 1.6 / 71.7 |
-| `pair06_mech_biped_customrig` | Custom utility mech | 5 | 6,741 | 4,062 | 0.000 | 0 | 0.8 / 14.9 |
-| `pair07_static_prop_modular` | Static modular prop | 4 | 17,119 | 5,542 | 0.000 | 0 | 0.5 / 34.1 |
 
 ## What these numbers do and do not show
 
