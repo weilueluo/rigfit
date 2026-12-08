@@ -10,7 +10,7 @@ from scipy.spatial import cKDTree
 
 from .topology import face_normals
 from .types import Mesh
-from .winding import FastWindingNumber
+from .winding import FastWindingNumber, exact_winding_number
 
 __all__ = ["Closest", "Surface"]
 
@@ -133,11 +133,20 @@ class Surface:
         # A closed chain can have overlapping, inward, or nested components.
         # Sum signed crossings instead of losing multiplicity to ray parity.
         degree, check = self._closed_degree(q, [0.327311, -0.216837, 1.0])
+        for direction in ([1.0, 0.371937, -0.246213], [-0.19813, 1.0, 0.49379]):
+            if not len(check):
+                break
+            degree[check], again = self._closed_degree(q[check], direction)
+            check = check[again]
         if len(check):
-            degree[check], again = self._closed_degree(q[check], [1.0, 0.371937, -0.246213])
-            if len(again):
-                ids = check[again]
-                degree[ids] = self.winding(p[ids])
+            # Do not build a whole-mesh hierarchy to resolve one exceptional
+            # ray. Direct solid angles give the same oriented sign.
+            if len(check) <= 8 and "winding" not in self.__dict__:
+                degree[check] = exact_winding_number(
+                    self.xyz, self.mesh.faces, (p[check] - self.origin) / self.scale
+                )
+            else:
+                degree[check] = self.winding(p[check])
         return degree > 0.5
 
     def _closed_degree(self, q, direction):

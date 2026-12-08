@@ -31,7 +31,9 @@ def _violation(surfaces, x, gap):
         p = x
         if surface.is_watertight:
             low, high = surface.bounds
-            p = x[((x >= low - gap) & (x <= high + gap)).all(1)]
+            precision = 4 * np.finfo(np.float32).eps if surface.scene is not None else 1e-12
+            margin = max(gap, precision * surface.scale)
+            p = x[((x >= low - margin) & (x <= high + margin)).all(1)]
             inside = surface.inside(p)
             if inside.any():
                 # The deepest inside point dominates every exterior clearance
@@ -39,7 +41,6 @@ def _violation(surfaces, x, gap):
                 p = p[inside]
             if len(p):
                 distance = np.linalg.norm(p - surface.closest(p).points, axis=1)
-                precision = 4 * np.finfo(np.float32).eps if surface.scene is not None else 1e-12
                 distance[distance <= precision * surface.scale] = 0
                 depth = distance.max() if inside.any() else -distance.min()
                 worst = max(worst, gap + depth)
