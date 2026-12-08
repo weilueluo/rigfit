@@ -41,3 +41,25 @@ def test_distance_rays_and_large_translation(box, backend):
     np.testing.assert_allclose(s.rays(p, [0, 0, -2]), [0.25, 0.75])
     flipped = Surface(Mesh(mesh.vertices, mesh.faces[:, ::-1]), backend=backend)
     assert flipped.signed_distance(p)[0] > 0
+
+
+def test_inside_routes_split_closed_open_nested_and_reversed_shells(box):
+    from rigfit.core.topology import join_meshes
+
+    outside = box(size=(2, 2, 2))
+    inner = box()
+    split = Mesh(inner.vertices[inner.faces.ravel()], np.arange(inner.faces.size).reshape(-1, 3))
+    queries = [[0.123, 0.234, 0.345], [0.83, 0.1, 0], [1.01, 0, 0]]
+    for m in (
+        split,
+        join_meshes((outside, inner)),
+        Mesh(inner.vertices, inner.faces[:, ::-1]),
+        Mesh(inner.vertices, inner.faces[:-2]),
+        join_meshes((inner, inner)),
+    ):
+        s = Surface(m)
+        np.testing.assert_array_equal(
+            s.inside(queries), exact_winding_number(m.vertices, m.faces, queries) > 0.5
+        )
+        assert s.is_watertight == (len(m.faces) != len(inner.faces) - 2)
+    assert Surface(split).signed_distance([[0.5, 0.12, -0.1]])[0] == 0

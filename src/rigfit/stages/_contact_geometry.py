@@ -22,14 +22,7 @@ def _intercepts(seg, tri):
 
 
 def signed_at(surface, p, hit, tolerance=0.0):
-    d = np.linalg.norm(p - hit.points, axis=1)
-    # Winding at a point exactly on a triangle is singular. Such
-    # witnesses are contact, not evidence for either volume side.
-    precision = 4 * np.finfo(np.float32).eps if surface.scene is not None else 1e-12
-    off = d > max(surface.scale * precision, tolerance)
-    d[~off] = 0
-    d[off] *= np.where(surface.winding(p[off]) > 0.5, -1.0, 1.0)
-    return d
+    return surface.signed_distance(p, closest=hit, tolerance=tolerance)
 
 
 class Field:

@@ -5,6 +5,7 @@ from functools import cached_property
 
 import numpy as np
 from scipy import sparse
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from .topology import face_normals
@@ -85,6 +86,70 @@ class Surface:
         return FastWindingNumber(self.mesh.vertices, self.mesh.faces)
 
     @cached_property
+    def _sign_topology(self):
+        # UV and material splits are not boundaries. Do not repair holes or
+        # merge merely nearby sheets when deciding whether parity is admissible.
+        _, inv = np.unique(self.xyz, axis=0, return_inverse=True)
+        f = inv.reshape(-1)[self.mesh.faces]
+        a = f.ravel().astype(np.int64)
+        b = f[:, [1, 2, 0]].ravel().astype(np.int64)
+        n = int(f.max()) + 1
+        keys, inverse, counts = np.unique(
+            np.minimum(a, b) * n + np.maximum(a, b), return_inverse=True, return_counts=True
+        )
+        oriented = np.bincount(inverse, np.sign(b - a))
+        closed = bool((oriented == 0).all() and (counts != 1).all())
+        manifold = closed and (counts == 2).all()
+        parity = False
+        if manifold:
+            i, j = np.divmod(keys, n)
+            g = sparse.csr_matrix((np.ones(len(i), bool), (i, j)), shape=(n, n))
+            _, labels = connected_components(g, directed=False)
+            a, b, c = self.tri.transpose(1, 0, 2)
+            parity = len(np.unique(labels[f[:, 0]])) == 1 and _dot(a, np.cross(b, c)).sum() > 0
+        exceptional = (counts[inverse] > 2).reshape(-1, 3).any(1)
+        return closed, parity, exceptional
+
+    @property
+    def is_watertight(self):
+        """Whether the oriented triangle chain has zero boundary, after exact split welding."""
+        return self._sign_topology[0]
+
+    def inside(self, points):
+        """Positive oriented degree, not even/odd occupancy in nested or reversed solids."""
+        p = np.asarray(points, float).reshape(-1, 3)
+        if not len(p):
+            return np.empty(0, bool)
+        if not np.isfinite(p).all():
+            raise ValueError("nonfinite inside query")
+        if self.scene is None or not self.is_watertight:
+            return self.winding(p) > 0.5
+        q = ((p - self.origin) / self.scale).astype("float32")
+        if self._sign_topology[1]:
+            return (
+                self.scene.compute_occupancy(self.tensor(q), nthreads=1, nsamples=3).numpy() > 0.5
+            )
+        # A closed chain can have overlapping, inward, or nested components.
+        # Sum signed crossings instead of losing multiplicity to ray parity.
+        direction = np.array([0.327311, -0.216837, 1.0], dtype="float32")
+        rays = np.column_stack((q, np.broadcast_to(direction, q.shape)))
+        hits = self.scene.list_intersections(self.tensor(rays), nthreads=1)
+        ids = hits["ray_ids"].numpy().astype(int)
+        faces = hits["primitive_ids"].numpy().astype(int)
+        cosine = self.normals[faces] @ direction
+        degree = np.bincount(ids, np.sign(cosine), minlength=len(p))
+        u, v = hits["primitive_uvs"].numpy().T
+        eps = 8 * np.finfo(np.float32).eps
+        uncertain = (
+            (np.minimum(np.minimum(u, v), 1 - u - v) <= eps)
+            | (abs(cosine) <= eps)
+            | self._sign_topology[2][faces]
+        )
+        check = np.unique(ids[uncertain])
+        degree[check] = self.winding(p[check]) if len(check) else 0
+        return degree > 0.5
+
+    @cached_property
     def _index(self):
         c = self.tri.mean(1)
         return cKDTree(c), np.linalg.norm(self.tri - c[:, None], axis=2).max()
@@ -148,11 +213,16 @@ class Surface:
         xyz = np.einsum("ni,nij->nj", bary, self.mesh.vertices[f[ids]])
         return Closest(xyz, self.normals[ids], ids, bary)
 
-    def signed_distance(self, points, *, closest=None):
+    def signed_distance(self, points, *, closest=None, tolerance=0.0):
         """Negative iff oriented winding exceeds 1/2, including nested shells."""
         p = np.asarray(points, float).reshape(-1, 3)
         hit = self.closest(p) if closest is None else closest
-        return np.linalg.norm(p - hit.points, axis=1) * np.where(self.winding(p) > 0.5, -1, 1)
+        d = np.linalg.norm(p - hit.points, axis=1)
+        precision = 4 * np.finfo(np.float32).eps if self.scene is not None else 1e-12
+        off = d > max(self.scale * precision, tolerance)
+        d[~off] = 0
+        d[off] *= np.where(self.inside(p[off]), -1.0, 1.0)
+        return d
 
     def rays(self, origins, directions):
         """Return first nonnegative ray parameters; misses have value +inf."""
