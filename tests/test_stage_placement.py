@@ -33,7 +33,9 @@ def _views(mesh):
 @pytest.mark.parametrize("solver,count", [(P1, 1), (P2, 2), (P3, 4)])
 def test_calibrated_recovery(context, box, solver, count):
     mesh = box(size=(0.45, 0.24, 0.31))
-    part = PartSpec("part", mesh, anchor=(0, -0.55, 0), views=_views(mesh))
+    part = PartSpec(
+        "part", mesh, anchor=(0, -0.55, 0.17 if solver is P3 else 0), views=_views(mesh)
+    )
     ctx = context(box(), part)
     ctx = replace(ctx, target=replace(ctx.target, points=mesh.vertices + part.anchor))
     obs = PrecomputedMaskVision().observe(ctx, part)
@@ -58,6 +60,17 @@ def test_enclosing_scale_and_mirrored_winding(context, humanoid, box):
     assert len(r.mesh.vertices) == 2 * len(m.vertices)
     assert [i[-1] for i in r.instances] == [3, 4]
     np.testing.assert_equal(r.mesh.faces[len(m.faces) :] - len(m.vertices), m.faces[:, [0, 2, 1]])
+
+
+def test_p3_rejects_a_clean_but_anatomically_high_observation(context, box):
+    m = box(size=(0.45, 0.24, 0.31))
+    part = PartSpec("panel", m, anchor=(0, -0.55, 0), views=_views(m))
+    ctx = context(box(), part)
+    ctx = replace(ctx, target=replace(ctx.target, points=m.vertices + part.anchor))
+    prior = P0().place(ctx, part, m, VisionResult(()))
+    result = P3().place(ctx, part, m, PrecomputedMaskVision().observe(ctx, part))
+    assert result.diagnostics["rejected_upper_rise_m"] > 0.025 * ctx.scale
+    np.testing.assert_array_equal(result.mesh.vertices, prior.mesh.vertices)
 
 
 @pytest.mark.parametrize("factor", [0.72, 1.30])

@@ -484,6 +484,28 @@ class P0:
         details = {"minimum_scale": float(lower)}
         views = select_views(observations.views, self.view_count) if self.view_count else []
         prior = mat.copy()
+
+        def finish(matrix, material, report, anatomical=None):
+            if self.view_count == 4 and not np.array_equal(matrix, prior):
+                if anatomical is None:
+                    anatomical = _materialize(ctx, part, mesh, prior)
+                rise = np.quantile(material[0].vertices @ ctx.up, 0.92) - np.quantile(
+                    anatomical[0].vertices @ ctx.up, 0.92
+                )
+                if rise > 0.025 * ctx.scale:
+                    matrix, material = prior, anatomical
+                    report = {
+                        "minimum_scale": float(lower),
+                        "views": [],
+                        "gates": dict(observations.diagnostics),
+                        "rejected_upper_rise_m": float(rise),
+                        "fallback": "registered upper envelope exceeds anatomical prior",
+                    }
+            out, instances, joints = material
+            return PlacementResult(
+                out, matrix, instances=instances, vertex_joints=joints, diagnostics=report
+            )
+
         if len(views) > 1 and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15)):
             views = views[:1]
         if self.view_count:
@@ -505,16 +527,8 @@ class P0:
         if support and len(support) == len(views):
             material = _materialize(ctx, part, mesh, prior)
             mat, decision = _concept_pose(ctx, part, material, prior, pivot, views, lower)
-            out, instances, joints = (
-                material if "fallback" in decision else _materialize(ctx, part, mesh, mat)
-            )
-            return PlacementResult(
-                out,
-                mat,
-                instances=instances,
-                vertex_joints=joints,
-                diagnostics={**details, **decision},
-            )
+            candidate = material if "fallback" in decision else _materialize(ctx, part, mesh, mat)
+            return finish(mat, candidate, {**details, **decision}, anatomical=material)
         if support:
             partial_names = {v.name for v in support}
             views = [v for v in views if v.name not in partial_names]
@@ -563,9 +577,7 @@ class P0:
                 out, instances, joints = _materialize(ctx, part, mesh, mat)
         if "fallback" in details:
             details["minimum_scale"] = float(lower)
-        return PlacementResult(
-            out, mat, instances=instances, diagnostics=details, vertex_joints=joints
-        )
+        return finish(mat, (out, instances, joints), details)
 
 
 class P1(P0):
