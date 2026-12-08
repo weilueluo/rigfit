@@ -26,7 +26,28 @@ def _queries(surfaces, x, gap):
 
 
 def _violation(surfaces, x, gap):
-    return max(0.0, max(np.max(need, initial=0) for need, _ in _queries(surfaces, x, gap)))
+    worst = 0.0
+    for surface in surfaces:
+        p = x
+        if surface.is_watertight:
+            low, high = surface.bounds
+            p = x[((x >= low - gap) & (x <= high + gap)).all(1)]
+            inside = surface.inside(p)
+            if inside.any():
+                # The deepest inside point dominates every exterior clearance
+                # deficit. Do not compute closest triangles for the latter.
+                p = p[inside]
+            if len(p):
+                distance = np.linalg.norm(p - surface.closest(p).points, axis=1)
+                precision = 4 * np.finfo(np.float32).eps if surface.scene is not None else 1e-12
+                distance[distance <= precision * surface.scale] = 0
+                depth = distance.max() if inside.any() else -distance.min()
+                worst = max(worst, gap + depth)
+            continue
+        if len(p):
+            sd = surface.signed_distance(p)
+            worst = max(worst, gap - float(sd.min()))
+    return worst
 
 
 def _rigid_shift(surfaces, x, gap, scale, iterations):
@@ -69,19 +90,27 @@ def _rotations(rest, x, e, weights=None):
     return u @ vt
 
 
-class S0:
+class _Obstacles:
+    def surfaces(self, meshes):
+        previous = getattr(self, "_previous", {})
+        current = {m: previous[m] if m in previous else Surface(m) for m in meshes}
+        self._previous = current
+        return tuple(current[m] for m in meshes)
+
+
+class S0(_Obstacles):
     def solve(self, ctx, part, placement):
-        surfaces = tuple(Surface(m) for m in ctx.colliders)
+        surfaces = self.surfaces(ctx.colliders)
         gap = ctx.scale * ctx.config.gap_ratio
         return ContactReport(placement.mesh, 0, _violation(surfaces, placement.mesh.vertices, gap))
 
 
-class S2:
+class S2(_Obstacles):
     """Local rotations preserve rest edges; unilateral multipliers persist across iterations."""
 
     def solve(self, ctx, part, placement):
         mesh = placement.mesh
-        surfaces = tuple(Surface(m) for m in ctx.colliders)
+        surfaces = self.surfaces(ctx.colliders)
         gap, iters = ctx.scale * ctx.config.gap_ratio, ctx.config.contact_iterations
         initial = _violation(surfaces, mesh.vertices, gap)
         if initial <= ctx.scale * 1e-6:
@@ -139,4 +168,6 @@ class S5:
     def solve(self, context, part, placement):
         from .contact_s5 import S5 as Solver
 
-        return Solver().solve(context, part, placement)
+        if not hasattr(self, "_solver"):
+            self._solver = Solver()
+        return self._solver.solve(context, part, placement)

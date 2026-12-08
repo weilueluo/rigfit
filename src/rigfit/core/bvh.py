@@ -59,7 +59,8 @@ class Surface:
         if not len(mesh.faces):
             raise ValueError("surface needs triangles")
         self.mesh = mesh
-        self.origin = (mesh.vertices.min(0) + mesh.vertices.max(0)) / 2
+        self.bounds = mesh.vertices.min(0), mesh.vertices.max(0)
+        self.origin = (self.bounds[0] + self.bounds[1]) / 2
         self.scale = mesh.extent or 1.0
         self.xyz = (mesh.vertices - self.origin) / self.scale
         self.tri = self.xyz[mesh.faces]
@@ -131,13 +132,22 @@ class Surface:
             )
         # A closed chain can have overlapping, inward, or nested components.
         # Sum signed crossings instead of losing multiplicity to ray parity.
-        direction = np.array([0.327311, -0.216837, 1.0], dtype="float32")
+        degree, check = self._closed_degree(q, [0.327311, -0.216837, 1.0])
+        if len(check):
+            degree[check], again = self._closed_degree(q[check], [1.0, 0.371937, -0.246213])
+            if len(again):
+                ids = check[again]
+                degree[ids] = self.winding(p[ids])
+        return degree > 0.5
+
+    def _closed_degree(self, q, direction):
+        direction = np.asarray(direction, dtype="float32")
         rays = np.column_stack((q, np.broadcast_to(direction, q.shape)))
         hits = self.scene.list_intersections(self.tensor(rays), nthreads=1)
         ids = hits["ray_ids"].numpy().astype(int)
         faces = hits["primitive_ids"].numpy().astype(int)
         cosine = self.normals[faces] @ direction
-        degree = np.bincount(ids, np.sign(cosine), minlength=len(p))
+        degree = np.bincount(ids, np.sign(cosine), minlength=len(q))
         u, v = hits["primitive_uvs"].numpy().T
         eps = 8 * np.finfo(np.float32).eps
         uncertain = (
@@ -145,9 +155,7 @@ class Surface:
             | (abs(cosine) <= eps)
             | self._sign_topology[2][faces]
         )
-        check = np.unique(ids[uncertain])
-        degree[check] = self.winding(p[check]) if len(check) else 0
-        return degree > 0.5
+        return degree, np.unique(ids[uncertain])
 
     @cached_property
     def _index(self):
@@ -163,8 +171,9 @@ class Surface:
             ids = hit["primitive_ids"].numpy().astype(int)
             uv = hit["primitive_uvs"].numpy().astype(float)
             bary = np.column_stack((1 - uv.sum(1), uv))
-            if np.any(ids >= len(self.tri)) or not np.isfinite(bary).all():
-                ids, bary = self._scipy_closest(q)
+            invalid = (ids >= len(self.tri)) | ~np.isfinite(bary).all(1)
+            if invalid.any():
+                ids[invalid], bary[invalid] = self._scipy_closest(q[invalid])
         else:
             ids, bary = self._scipy_closest(q)
         xyz = np.einsum("ni,nij->nj", bary, self.mesh.vertices[self.mesh.faces[ids]])
