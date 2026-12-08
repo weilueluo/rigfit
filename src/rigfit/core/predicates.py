@@ -1,11 +1,18 @@
 """Closed-set intersections on binary64 coordinates, with exact dyadic fallback."""
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from .topology import edges
 from .types import Mesh
 
-__all__ = ["coplanar_intersection", "count_crossings", "edge_triangle_intersection", "orient3d"]
+__all__ = [
+    "coplanar_intersection",
+    "count_crossings",
+    "crossing_pairs",
+    "edge_triangle_intersection",
+    "orient3d",
+]
 
 
 def _integer_points(points):
@@ -124,19 +131,42 @@ def edge_triangle_intersection(edge, triangle):
     return hit.reshape(shape)
 
 
+def _box_pairs(segments, triangles):
+    """Conservative Chebyshev balls, bucketed by size so one long triangle cannot flood a query."""
+    el, eh = segments.min(1), segments.max(1)
+    fl, fh = triangles.min(1), triangles.max(1)
+
+    def boxes(lo, hi):
+        centers = 0.5 * lo + 0.5 * hi
+        radii = np.maximum(centers - lo, hi - centers).max(1)
+        return centers, np.nextafter(radii, np.inf)
+
+    ec, er = boxes(el, eh)
+    fc, fr = boxes(fl, fh)
+    exponents = np.frexp(fr)[1]
+    for level in np.unique(exponents):
+        face = np.flatnonzero(exponents == level)
+        tree = cKDTree(fc[face])
+        extra = fr[face].max()
+        for start in range(0, len(el), 256):
+            batch = slice(start, start + 256)
+            matches = tree.query_ball_point(
+                ec[batch], np.nextafter(er[batch] + extra, np.inf), p=np.inf
+            )
+            lengths = np.fromiter(map(len, matches), int)
+            if lengths.sum():
+                fi = face[np.concatenate(matches).astype(int)]
+                ei = np.repeat(start + np.arange(len(matches)), lengths)
+                ok = ((fl[fi] <= eh[ei]) & (el[ei] <= fh[fi])).all(1)
+                if ok.any():
+                    yield ei[ok], fi[ok]
+
+
 def _candidates(a, e, b):
     try:
         import ipctk
     except ImportError:
-        triangles = b.vertices[b.faces]
-        lo, hi = triangles.min(1), triangles.max(1)
-        order = np.argsort(lo[:, 0])
-        for i, seg in enumerate(a.vertices[e]):
-            lower, upper = seg.min(0), seg.max(0)
-            ix = order[: np.searchsorted(lo[order, 0], upper[0], side="right")]
-            ids = ix[((hi[ix] >= lower) & (lo[ix] <= upper)).all(1)]
-            if len(ids):
-                yield np.full(len(ids), i), ids
+        yield from _box_pairs(a.vertices[e], b.vertices[b.faces])
     else:
         tree = ipctk.LBVH()
         tree.build(np.vstack((a.vertices, b.vertices)), e, b.faces + len(a.vertices))
@@ -146,19 +176,23 @@ def _candidates(a, e, b):
             yield [c.edge_id for c in chunk], [c.face_id for c in chunk]
 
 
-def count_crossings(a: Mesh, b: Mesh) -> int:
-    """Count indexed edge/opposite-face pairs in both directions. Touch counts."""
+def crossing_pairs(a: Mesh, source_edges, b: Mesh):
+    """Yield matching edge and opposite face indices, one direction, including touches."""
     if np.any(a.vertices.min(0) > b.vertices.max(0)) or np.any(
         b.vertices.min(0) > a.vertices.max(0)
     ):
-        return 0
-    total = 0
-    for source, target in ((a, b), (b, a)):
-        e = edges(source.faces)
-        for ei, fi in _candidates(source, e, target):
-            total += int(
-                edge_triangle_intersection(
-                    source.vertices[e[ei]], target.vertices[target.faces[fi]]
-                ).sum()
-            )
-    return total
+        return
+    for ei, fi in _candidates(a, source_edges, b):
+        ei, fi = np.asarray(ei), np.asarray(fi)
+        hit = edge_triangle_intersection(a.vertices[source_edges[ei]], b.vertices[b.faces[fi]])
+        if hit.any():
+            yield ei[hit], fi[hit]
+
+
+def count_crossings(a: Mesh, b: Mesh) -> int:
+    """Count indexed edge/opposite-face pairs in both directions. Touch counts."""
+    return sum(
+        len(ei)
+        for source, target in ((a, b), (b, a))
+        for ei, _ in crossing_pairs(source, edges(source.faces), target)
+    )

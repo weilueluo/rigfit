@@ -21,6 +21,7 @@ __all__ = [
     "unweld",
     "vertex_normals",
     "weld",
+    "welded_surface",
 ]
 
 
@@ -69,6 +70,12 @@ def weld(vertices, faces, *, tolerance=0.0) -> Weld:
 
 def unweld(values, mapping: Weld):
     return np.asarray(values)[mapping.inverse]
+
+
+def welded_surface(mesh: Mesh) -> Mesh:
+    """Untextured collision geometry; leave the indexed render mesh and its UVs intact."""
+    w = weld(mesh.vertices, mesh.faces, tolerance=mesh.extent * 1e-6)
+    return Mesh(w.vertices, w.faces, mesh.name)
 
 
 def components(mesh: Mesh, *, tolerance=0.0):
