@@ -2,7 +2,46 @@ import numpy as np
 import pytest
 
 from rigfit.core.topology import join_meshes
-from rigfit.core.types import Asset, Mesh, Skeleton, SkinWeights
+from rigfit.core.transforms import evaluate, pose_samples
+from rigfit.core.types import (
+    AssemblySpec,
+    Asset,
+    FitConfig,
+    Mesh,
+    Skeleton,
+    SkinWeights,
+    StageContext,
+)
+from rigfit.presets import GenericPreset
+
+
+@pytest.fixture
+def context():
+    def make(base, part, *, config=None, preset=None):
+        config = config or FitConfig()
+        asset = Asset((base,)) if isinstance(base, Mesh) else base
+        spec = AssemblySpec(asset, (part,))
+        sk = asset.skeleton
+        p = sk.palette(config.fit_pose) if sk else None
+        bind = asset.meshes[0]
+        body = evaluate(bind, p)
+        poses = pose_samples(asset, config)
+        target = (preset or GenericPreset()).target(spec, part, body, sk, p)
+        return StageContext(
+            body,
+            bind,
+            sk,
+            p,
+            poses,
+            (body,),
+            tuple((evaluate(bind, p),) for p in poses),
+            target,
+            np.array(spec.up, float),
+            np.array(spec.forward, float),
+            config,
+        )
+
+    return make
 
 
 @pytest.fixture
