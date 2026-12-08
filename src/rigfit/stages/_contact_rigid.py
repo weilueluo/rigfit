@@ -94,28 +94,14 @@ def material_patch(field, moving, obstacles, gap):
     return guard, reciprocal, count
 
 
-def fit_rigid(field, rest, faces, pivot, gap, iterations, fixed, enclosed):
-    extent = max(np.ptp(rest, axis=0).max(), np.finfo(float).tiny)
-    limit = min(0.035 * extent, 0.035)
-    transverse = min(limit, 0.02 * extent) if enclosed else limit
-    axis = unit(field.axis)
-    moving = _Simplices(Surface(Mesh(rest, faces)), edges(faces))
-    obstacles = [_Simplices(s, e) for s, e in zip(field.surfaces, field.edges)]
-    points, reciprocal, initial = material_patch(field, moving, obstacles, gap)
+def _system(field, mesh, pivot, obstacles, gap, extent):
+    moving = _Simplices(Surface(mesh), edges(mesh.faces))
+    points, reciprocal, _ = material_patch(field, moving, obstacles, gap)
     lever = points - pivot
-    attachment = np.array([0.25] * 6 + [0.5])
-
-    def pose(p):
-        t = np.zeros(3) if fixed else _ball(p[:3] * extent, limit)
-        if enclosed and axis.any():
-            axial = (t @ axis) * axis
-            t = axial + _ball(t - axial, transverse)
-        return t, _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(1.15))
 
     def evaluate(p):
-        t, angle, log_s = pose(p)
+        t, angle, log_s = p[:3] * extent, p[3:6], p[6]
         s, r = np.exp(log_s), so3_exp(angle)
-        params = np.r_[t / extent, angle, log_s]
         arm = s * (lever @ r.T)
         sd, normal = field.ordered_sample(pivot + t + arm)
         support = int(sd.argmin())
@@ -140,43 +126,195 @@ def fit_rigid(field, rest, faces, pivot, gap, iterations, fixed, enclosed):
             j = np.vstack((j, jac[support], jac[support]))
             b = np.r_[b, deficit[support], min(0.0, deficit[support] + gap / extent)]
             w = np.r_[w, 2.0, 2.0]
-        if fixed:
-            j[:, :3] = 0
-        cost = w @ (b * b) + attachment @ (params * params)
         jw = j.T * w
-        return cost, params, jw @ j + np.diag(attachment), jw @ b - attachment * params
+        return w @ (b * b), jw @ j, jw @ b, np.maximum(0, deficit).max()
+
+    return evaluate, dict(material_samples=len(points), reciprocal_samples=len(reciprocal))
+
+
+def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagittal, ground=None):
+    """Solve one similarity, or its reflected copies, in a shared tangent space."""
+    extent = max(min(m.extent for m in meshes), np.finfo(float).tiny)
+    limit = min(0.035 * extent, 0.035)
+    expanded = min(0.06 * extent, 0.06)
+    transverse = min(limit, 0.02 * extent) if enclosed else limit
+    axis = unit(field.axis)
+    projection = np.eye(7)
+    mirrors = [np.eye(7)]
+    if len(meshes) == 2:
+        pivots = [sagittal.center(m) for m in meshes] if not fixed else pivots
+        mirror = np.eye(7)
+        mirror[:3, :3] = sagittal.reflection
+        mirror[3:6, 3:6] = -sagittal.reflection  # angular velocity is an axial vector
+        mirrors.append(mirror)
+    elif sagittal is not None and sagittal.centered(meshes[0]):
+        if not fixed:
+            pivots = [sagittal.pivot(meshes[0])]
+        lateral = np.outer(sagittal.side, sagittal.side)
+        projection[:3, :3] -= lateral
+        projection[3:6, 3:6] = lateral
+        axis = unit(projection[:3, :3] @ axis)
+    if fixed:
+        projection[:3, :3] = 0
+    obstacles = [_Simplices(s, e) for s, e in zip(field.surfaces, field.edges)]
+    systems = [_system(field, m, c, obstacles, gap, extent) for m, c in zip(meshes, pivots)]
+    attachment = np.array([0.25] * 6 + [0.5])
+
+    def pose(p, bound=limit):
+        p = projection @ p
+        t = _ball(p[:3] * extent, bound)
+        if enclosed and axis.any():
+            axial = (t @ axis) * axis
+            t = axial + _ball(t - axial, transverse)
+        return np.r_[
+            t / extent, _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(1.15))
+        ]
+
+    def evaluate(params):
+        h = np.diag(attachment)
+        g = -attachment * params
+        cost = attachment @ (params * params)
+        pen = 0
+        for (system, _), mirror in zip(systems, mirrors):
+            c, hh, gg, d = system(mirror @ params)
+            jac = mirror @ projection
+            cost += c / len(meshes)
+            h += jac.T @ hh @ jac / len(meshes)
+            g += jac.T @ gg / len(meshes)
+            pen = max(pen, d)
+        return cost, params, h, g, pen
 
     state = evaluate(np.zeros(7))
     for step in range(1, max(12, 2 * iterations) + 1):
-        energy, params, h, g = state
+        energy, params, h, g, _ = state
         update = np.linalg.solve(h, g)
         if np.linalg.norm(update) < 1e-8:
             break
         for fraction in (1, 0.5, 0.25, 0.125):
             trial = params + fraction * update
             trial[3:6] = so3_log(so3_exp(fraction * update[3:6]) @ so3_exp(params[3:6]))
-            candidate = evaluate(trial)
+            candidate = evaluate(pose(trial))
             if candidate[0] < energy - 1e-14:
                 state = candidate
                 break
         else:
             break
-    t, angle, log_s = pose(state[1])
-    size = float(np.exp(log_s))
-    out = pivot + t + size * ((rest - pivot) @ so3_exp(angle).T)
-    return (
-        out,
-        step,
-        dict(
-            initial_crossings=initial,
-            similarity_scale=size,
+    initial = np.array([field.count(m) for m in meshes])
+
+    def output(p):
+        res = []
+        for m, pivot, mirror in zip(meshes, pivots, mirrors):
+            par = mirror @ p
+            t, angle, scale = par[:3] * extent, par[3:6], np.exp(par[6])
+            # Transform displacements, so identity reproduces even coplanar
+            # exact contacts bit-for-bit.
+            v = m.vertices + (m.vertices - pivot) @ (scale * so3_exp(angle) - np.eye(3)).T + t
+            res.append((v, t, angle, scale))
+        return res
+
+    def audit(p):
+        return np.array([field.count(Mesh(v, m.faces)) for (v, *_), m in zip(output(p), meshes)])
+
+    p = state[1]
+    counts = audit(p)
+    if (counts > initial).any() or (initial.any() and counts.sum() > 0):
+        best_p, best_state = np.zeros(7), evaluate(np.zeros(7))
+        best = (initial.sum(), best_state[-1], best_state[0])
+
+        def consider(trial, extended=False):
+            nonlocal best, best_p, best_state
+            count = audit(trial)
+            if (
+                (count > initial).any()
+                or (extended and count.sum() >= initial.sum())
+                or count.sum() > best[0]
+            ):
+                return
+            if extended and any(
+                field.ordered_sample(v)[0].min() > 2 * gap for v, *_ in output(trial)
+            ):
+                return
+            value = evaluate(trial)
+            key = (count.sum(), value[-1], value[0])
+            if key < best:
+                best, best_p, best_state = key, trial, value
+
+        for alpha in (1, 0.75, 0.5, 0.25):
+            consider(alpha * p)
+        if initial.any():
+            normals = []
+            for m, mirror in zip(meshes, mirrors):
+                sd, n = field.ordered_sample(m.vertices)
+                normals.append(mirror[:3, :3] @ ((np.maximum(gap - sd, 0)[:, None] * n).sum(0)))
+            outward = unit(projection[:3, :3] @ np.sum(normals, axis=0))
+            for frac in (0.5, 1.0):
+                for shift, scale in ((0, 0.12), (expanded / extent, 0), (expanded / extent, 0.06)):
+                    consider(
+                        pose(frac * np.r_[shift * outward, np.zeros(3), np.log1p(scale)], expanded),
+                        extended=frac * shift * extent > limit,
+                    )
+            # A stationary sample objective can still straddle a long exact
+            # crossing strip. Poll nearby similarities, not individual vertices.
+            if best[0] > initial.sum() / 2 and sagittal is not None:
+                delta = np.zeros((4, 7))
+                delta[0, :3] = 0.5 * limit / extent * outward
+                delta[1, :3] = 0.5 * limit / extent * axis
+                delta[2, 3:6] = np.deg2rad(3) * sagittal.side
+                delta[3, 6] = np.log(1.05)
+                for d in delta:
+                    origin = best_p
+                    for sign in (-1, 1):
+                        consider(pose(origin + sign * d))
+        p, state = best_p, best_state
+    if ground is not None and np.any(p):
+        # Preserve the measured distal support after rotation and scaling. A
+        # projected similarity still has to satisfy both attachment and exact
+        # crossing bounds; identity is always feasible.
+        original = p
+        p = np.zeros(7)
+        state = evaluate(p)
+        key = (initial.sum(), state[-1], state[0])
+        up, rows = ground
+
+        def floor(vertices):
+            return np.array([np.quantile(v[ix] @ up, 0.005) for v, ix in zip(vertices, rows)])
+
+        seated = floor(m.vertices for m in meshes)
+        for alpha in (1, 0.75, 0.5, 0.25):
+            trial = alpha * original
+            delta = seated - floor(v for v, *_ in output(trial))
+            if np.ptp(delta) > extent * 1e-8:
+                continue
+            trial[:3] += (delta.mean() / extent) * up
+            if not np.allclose(pose(trial), trial, atol=1e-12, rtol=0):
+                continue
+            count = audit(trial)
+            if (count > initial).any() or count.sum() > key[0]:
+                continue
+            value = evaluate(trial)
+            rank = (count.sum(), value[-1], value[0])
+            if rank < key:
+                p, state, key = trial, value, rank
+    result = []
+    for (v, t, angle, scale), count, (_, info) in zip(output(p), initial, systems):
+        report = dict(
+            **info,
+            initial_crossings=int(count),
+            similarity_scale=float(scale),
             translation_m=t.tolist(),
             rotation_deg=float(np.rad2deg(np.linalg.norm(angle))),
             rotation_vector=angle.tolist(),
-            translation_limit_m=float(limit),
+            translation_limit_m=float(max(limit, np.linalg.norm(t))),
             transverse_limit_m=float(transverse),
-            material_samples=len(points),
-            reciprocal_samples=len(reciprocal),
             objective=float(state[0]),
-        ),
-    )
+        )
+        result.append((v, step, report))
+    return result
+
+
+def fit_rigid(
+    field, rest, faces, pivot, gap, iterations, fixed, enclosed, sagittal=None, ground=None
+):
+    return fit_instances(
+        field, [Mesh(rest, faces)], [pivot], gap, iterations, fixed, enclosed, sagittal, ground
+    )[0]

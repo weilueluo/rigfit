@@ -6,8 +6,9 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.sparse.linalg import factorized
 
 from rigfit.core.topology import edges, unit
+from rigfit.core.types import Mesh
 
-from ._contact_geometry import contact_sample
+from ._contact_geometry import _damp_inversions, contact_sample
 
 
 def _strain_limit(rest, x, e, repeats=2, support=None):
@@ -126,28 +127,45 @@ def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
     if len(walls):
         i, j = np.sort(walls, axis=1).T
         tied = np.isin(a.astype(np.int64) * len(x) + b, i.astype(np.int64) * len(x) + j)
-    hits, nodes, _, _ = field.audit(x, faces, e)
-    for _ in range(3):
+    hits, nodes, points, obstacles = field.audit(x, faces, e)
+    for _ in range(8):
         if not hits:
             break
         ids = np.unique(nodes)
         sd, normal = field.ordered_sample(x)
         inside = np.maximum(0, -sd)
         _, labels = connected_components(adjacency[ids][:, ids], directed=False)
-        largest = labels == np.bincount(labels).argmax()
         all_ids = np.ones(len(ids), bool)
+        corners = np.searchsorted(ids, nodes)
+        outward = np.zeros_like(points)
+        for i in np.unique(obstacles):
+            mask = obstacles == i
+            outward[mask] = field.surfaces[i].closest(points[mask]).normals
+        h_plane = (
+            np.maximum(0, np.einsum("nki,ni->nk", points[:, None] - x[nodes], outward).max(1)) + gap
+        )
+        clusters = np.argsort(-np.bincount(labels), kind="stable")[:4]
         samples = [contact_sample(s, x[ids])[:2] for s in field.surfaces]
         fiber = x[a] - x[b]
         accepted = False
         trials = [(all_ids, unit(normal[ids].mean(0)))]
-        if not largest.all():
-            trials.append((largest, unit(normal[ids[largest]].mean(0))))
+        for cluster in clusters:
+            local = labels == cluster
+            if not local.all():
+                trials.append((local, unit(outward[local[corners].any(1)].mean(0))))
         trials.append((all_ids, unit((x[ids] - rest[ids]).mean(0))))
         for mask, direction in trials:
             if not direction.any():
                 continue
             d = np.broadcast_to(direction, (len(ids), 3))
             height = _support_height(field, x[ids], d, reach, gap, samples)
+            # A chord can graze an obstacle even with all of its corners
+            # outside. Press its whole local stencil past the witness plane.
+            cos = outward @ direction
+            forward = (cos > 0.25) & (h_plane <= reach * cos)
+            np.maximum.at(
+                height, corners[forward].ravel(), np.repeat(h_plane[forward] / cos[forward], 3)
+            )
             if not height[mask].any():
                 continue
             budget = _height_budget(fiber, length, direction)
@@ -161,6 +179,7 @@ def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
             for fraction in (1, 0.5):
                 proposed = x.copy()
                 proposed[moving] += fraction * h[moving, None] * direction
+                proposed = _damp_inversions(x, proposed, rest, faces)
                 depth = np.maximum(0, -field.ordered_sample(proposed[moving])[0])
                 if (
                     np.count_nonzero(depth) > np.count_nonzero(old)
@@ -168,9 +187,10 @@ def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
                     or np.linalg.norm(depth) > np.linalg.norm(old) + np.sqrt(len(old)) * gap
                 ):
                     continue
-                count, next_nodes, _, _ = field.audit(proposed, faces, e)
+                count, next_nodes, q, obs = field.audit(proposed, faces, e)
                 if count < hits:
                     hits, nodes, x, accepted = count, next_nodes, proposed, True
+                    points, obstacles = q, obs
                     break
             if accepted:
                 break
@@ -194,7 +214,7 @@ def warm_start(field, rest, faces, gap):
         return rest.copy()
     e = edges(faces)
     length = np.linalg.norm(rest[e[:, 0]] - rest[e[:, 1]], axis=1)
-    reach = max(2.2 * need.max(), 0.06 * field.surfaces[0].scale)
+    reach = min(2 * need.max(), 0.08 * field.surfaces[0].scale)
     rel = rest - field.center
     radial = unit(rel - (rel @ field.axis)[:, None] * field.axis)
     preferred = unit(np.average(normals[ids], weights=need[ids], axis=0))
@@ -208,17 +228,12 @@ def warm_start(field, rest, faces, gap):
     def energy(n):
         return np.mean(n * n) + np.max(n) ** 2 / 16
 
-    best_cost, best = energy(need), rest.copy()
-    for direction in candidates:
-        d = np.broadcast_to(direction, rest.shape)
-        if not d[ids].any(1).all():
-            continue
-        h = _support_height(field, rest[ids], d[ids], reach, gap[ids], samples)
-        offset = _envelope(len(rest), e, 0.25 * length, ids, h)[:, None] * d
-        move = np.any(offset != 0, axis=1)
-        if not move.any():
-            continue
-        candidate = _strain_limit(rest, rest + offset, e, repeats=4)
+    initial = field.count(Mesh(rest, faces))
+    initial_cost = energy(need)
+    best_key, best = (initial, initial_cost), rest.copy()
+
+    def consider(candidate):
+        nonlocal best_key, best
         offset = candidate - rest
         move = np.any(offset != 0, axis=1)
         residual = need.copy()
@@ -228,6 +243,75 @@ def warm_start(field, rest, faces, gap):
         cost = (
             energy(residual) + 0.25 * np.mean(offset * offset) + np.mean((need.max() * strain) ** 2)
         )
-        if cost < best_cost:
-            best_cost, best = cost, candidate
+        if cost < initial_cost:
+            key = field.count(Mesh(candidate, faces)), cost
+            if key < best_key:
+                best_key, best = key, candidate
+
+    for direction in candidates:
+        d = np.broadcast_to(direction, rest.shape)
+        if not d[ids].any(1).all():
+            continue
+        h = _support_height(field, rest[ids], d[ids], reach, gap[ids], samples)
+        if not h.any():
+            continue
+        offset = _envelope(len(rest), e, 0.25 * length, ids, h)[:, None] * d
+        consider(
+            _damp_inversions(rest, _strain_limit(rest, rest + offset, e, repeats=4), rest, faces)
+        )
+        if direction.ndim == 1 and initial:
+            # A broad coherent overlap can need an isometric escape; a height
+            # gradient should not be mandatory where it would fold thin sheets.
+            consider(rest + np.quantile(h[h > 0], 0.95) * direction)
+    if initial:
+        # A radial stretch is orientation preserving even across the medial
+        # axis, unlike independent nearest-normal displacements on two flanks.
+        arm = rel - (rel @ field.axis)[:, None] * field.axis
+        jac = np.einsum("ni,ni->n", arm[ids], normals[ids])
+        facing = jac > 0
+        if facing.any():
+            rate = np.clip(
+                np.quantile(need[ids][facing] / jac[facing], 0.85),
+                0,
+                min(0.25, reach / max(np.linalg.norm(arm, axis=1).max(), 1e-30)),
+            )
+            consider(rest + rate * arm)
+
+        # Diffuse *vectors*, not just scalar heights. Opposing pressure on a
+        # folded sheet then varies over the contact depth, not over one edge.
+        a, b = e.T
+        spacing = (
+            np.maximum(length, np.median(length[length > 0]) / 4)
+            if (length > 0).any()
+            else np.ones(len(e))
+        )
+        radius = max(np.quantile(need[ids], 0.75), np.median(spacing))
+        weight = (radius / spacing) ** 2
+        adj = sparse.csr_matrix(
+            (np.tile(weight, 2), (np.r_[a, b], np.r_[b, a])), shape=(len(rest),) * 2
+        )
+        solve = factorized((sparse.diags(1 + np.asarray(adj.sum(1)).ravel()) - adj).tocsc())
+        current = rest
+        for _ in range(6):
+            sd, n = field.ordered_sample(current)
+            depth = np.maximum(0, gap - sd)
+            step = field.support(current, n * depth[:, None], gap.min())
+            delta = solve(step)
+            trial = (
+                current
+                + delta
+                * np.minimum(
+                    1,
+                    (0.04 * field.surfaces[0].scale)
+                    / np.maximum(np.linalg.norm(delta, axis=1), 1e-30),
+                )[:, None]
+            )
+            travel = trial - rest
+            trial = (
+                rest
+                + travel
+                * np.minimum(1, reach / np.maximum(np.linalg.norm(travel, axis=1), 1e-30))[:, None]
+            )
+            current = _damp_inversions(current, trial, rest, faces)
+        consider(current)
     return best

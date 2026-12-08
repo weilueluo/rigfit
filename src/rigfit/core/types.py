@@ -412,7 +412,7 @@ class FitConfig:
     codec: object | None = None
     gap_ratio: float = 0.0015
     cull_distance_ratio: float = 0.04
-    harmonize_ratio: float = 0.02
+    harmonize_ratio: float = 0.004
     contact_iterations: int = 20
     influences: int = 4
     sweep_degrees: float = 20.0

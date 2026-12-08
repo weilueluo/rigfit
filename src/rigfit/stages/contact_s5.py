@@ -11,12 +11,22 @@ from scipy.spatial import cKDTree
 from rigfit.core.bvh import Surface
 from rigfit.core.topology import edges, graph, unit, vertex_normals, weld, welded_surface
 from rigfit.core.transforms import so3_exp
-from rigfit.core.types import ContactReport
+from rigfit.core.types import ContactReport, Mesh
 
-from ._contact_geometry import Field, carrier, lift, signed_at, wall_pairs
+from ._contact_continuation import continued_lift
+from ._contact_geometry import (
+    Field,
+    _damp_inversions,
+    _inverted_faces,
+    carrier,
+    lift,
+    signed_at,
+    wall_pairs,
+)
 from ._contact_proxy import proxy
-from ._contact_rigid import fit_rigid
+from ._contact_rigid import fit_instances, fit_rigid
 from ._contact_support import _strain_limit, press_witnesses, warm_start
+from ._symmetry import Sagittal
 from .contact import S2, _rotations
 
 __all__ = ["S5"]
@@ -30,6 +40,25 @@ def _limited(v, radius):
 
 def _subset(a, n):
     return a[np.linspace(0, len(a) - 1, min(len(a), n), dtype=int)]
+
+
+def _monotone_blend(rest, x, faces, counts, initial, field):
+    """Stay feasible for each topology's own exact count, including split render seams."""
+    end = counts(x)
+    if np.all(end <= initial):
+        return x
+    best = rest
+    sd = field.ordered_sample(_subset(rest, 2048))[0]
+    best_key = (initial.sum(), np.maximum(0, field.gap - sd).mean())
+    for alpha in (0.75, 0.5, 0.25, 0.1):
+        trial = _damp_inversions(rest, rest + alpha * (x - rest), rest, faces)
+        count = counts(trial)
+        if np.all(count <= initial) and count.sum() <= best_key[0]:
+            sd = field.ordered_sample(_subset(trial, 2048))[0]
+            key = (count.sum(), np.maximum(0, field.gap - sd).mean())
+            if key < best_key:
+                best, best_key = trial, key
+    return best
 
 
 class _Samples:
@@ -80,6 +109,7 @@ class _Samples:
 
 def _elastic(field, rest, f, gap, iterations, tolerance):
     x = warm_start(field, rest, f, gap)
+    warm = x
     samples = _Samples(x, f)
     e = samples.e
     a, b = e.T
@@ -88,7 +118,7 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
     # A deep contact needs a displacement field smooth over its depth, not
     # over one triangle. This also keeps refinement from softening the cloth.
     h = np.maximum(length, max(np.median(length) / 4, tolerance))
-    stiffness = 1 + ((depth[a] + depth[b]) / (2 * h)) ** 2
+    stiffness = np.minimum(25, 1 + ((depth[a] + depth[b]) / (2 * h)) ** 2)
     adj = sparse.csr_matrix(
         (np.tile(stiffness, 2), (np.r_[a, b], np.r_[b, a])), shape=(len(x), len(x))
     )
@@ -97,13 +127,20 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
     local_length = np.bincount(e.ravel(), np.repeat(length, 2), minlength=len(x)) / np.maximum(
         1, np.bincount(e.ravel(), minlength=len(x))
     )
-    trust = np.maximum(1.5 * local_length, gap + 0.5 * depth)[:, None]
+    scale = field.surfaces[0].scale
+    trust = np.minimum(
+        np.minimum(np.maximum(1.5 * local_length, gap + 0.5 * depth), 2 * local_length + gap),
+        0.04 * scale,
+    )[:, None]
     dual = np.zeros(len(samples.ids))
+    stencil_gap = samples.matrix @ gap
     rho = 4.0
     for step in range(iterations):
         need, normal = samples.query(field, x, gap, dual)
         if need.max() <= tolerance and (step or np.array_equal(x, rest)):
-            return x, step
+            break
+        cap = np.minimum(3 * np.maximum(need, 0) + 4 * stencil_gap, 0.05 * scale)
+        dual = np.minimum(dual, cap)
         active = need + dual > 0
         p = samples.matrix[active]
         support = np.asarray(p.sum(0)).ravel()
@@ -122,15 +159,29 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
         np.add.at(rhs, a, d)
         np.add.at(rhs, b, -d)
         q = p @ x
-        push = (need[active] + dual[active])[:, None] * normal[active]
-        rhs += rho * (p.T @ (q + field.support(q, push, gap.min())))
+        depth_push = np.maximum(need[active], 0)[:, None] * normal[active]
+        push = field.support(q, depth_push, gap.min())
+        direction = np.where((need[active] > 0)[:, None], unit(push), normal[active])
+        push += (dual[active] + np.minimum(need[active], 0))[:, None] * direction
+        rhs += rho * (p.T @ (q + push))
         lhs = lap + sparse.diags(anchor) + rho * (p.T @ p)
         trial = spsolve(lhs.tocsc(), rhs)
-        x = _strain_limit(rest, x + _limited(trial - x, trust), e, repeats=4, support=support)
+        trial = _strain_limit(rest, x + _limited(trial - x, trust), e, repeats=4, support=support)
+        x = _damp_inversions(x, x + _limited(trial - x, trust), rest, f, trust)
         next_rho = min(64.0, 1.3 * rho)
         dual = (rho / next_rho) * np.maximum(0, dual + need)
         rho = next_rho
-    return x, iterations
+    else:
+        step = iterations
+    if not np.array_equal(x, rest):
+
+        def counts(y):
+            return np.array([field.count(Mesh(y, f))])
+
+        if not np.array_equal(warm, rest) and counts(warm)[0] < counts(x)[0]:
+            x = warm
+        x = _monotone_blend(rest, x, f, counts, counts(rest), field)
+    return x, step
 
 
 def _witness_moves(field, x, f, nodes, points, obstacles, gap, tolerance):
@@ -218,14 +269,43 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
     degree = np.maximum(1, np.asarray(adj.sum(1)).ravel())[:, None]
     g = np.full(len(x), gap)
     active = None
-    for sweep in range(4):
+    a, b = samples.e.T
+    lengths = np.linalg.norm(rest[a] - rest[b], axis=1)
+
+    def quality(y):
+        nonzero = lengths > 0
+        strain = np.linalg.norm(y[a[nonzero]] - y[b[nonzero]], axis=1) / lengths[nonzero] - 1
+        count, nodes, hits, obs = field.audit(y, faces, samples.e)
+        depth = np.maximum(0, gap - field.ordered_sample(y)[0]).max()
+        if count:
+            # Long edges can cross a small obstacle with *all* vertex distances
+            # positive. Include the remaining normal exit at the exact witnesses.
+            push = _witness_moves(field, y, faces, nodes, hits, obs, gap, tol)
+            depth += np.linalg.norm(push, axis=1).mean()
+        return (
+            count,
+            int(_inverted_faces(rest, y, faces).sum()),
+            np.quantile(abs(strain), 0.99) if len(strain) else 0,
+            depth,
+        )
+
+    score = quality(x)
+    info["pre_polish_crossings"] = score[0]
+
+    def improves(trial):
+        cross, inv, strain, pen = trial
+        return (
+            inv <= score[1]
+            and strain <= max(0.35, 1.3 * score[2])
+            and (cross, inv, pen) < (score[0], score[1], score[3])
+        )
+
+    for sweep in range(8):
         need, n = samples.query(field, x, g, active=active)
         bad = need > tol
         count, nodes, points, obs = field.audit(x, faces, samples.e, active)
-        if not sweep:
-            info["pre_polish_crossings"] = count
         if not (bad.any() or count):
-            return x
+            break
         p = samples.matrix[bad]
         goals = field.support(p @ x, n[bad] * need[bad, None], gap)
         push = p.T @ goals
@@ -243,8 +323,6 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
             move = np.where(contact[:, None], 0.55 * push + 0.45 * avg, 0.75 * avg)
         # Bound local displacement gradients, rather than discarding an entire
         # update because a remote edge did not improve.
-        a, b = samples.e.T
-        lengths = np.linalg.norm(rest[a] - rest[b], axis=1)
         radius = (
             np.bincount(samples.e.ravel(), np.repeat(lengths, 2), minlength=len(x))[:, None]
             / degree
@@ -258,36 +336,140 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
         new = x + move
         neighborhood = np.any(move != 0, axis=1)
         patch_edges = samples.e[neighborhood[samples.e].any(1)]
-        if len(patch_edges):
-            new = _strain_limit(rest, new, patch_edges, repeats=6, support=mass)
         if sweep >= 2 and len(goals):
-            # Smoothing a sharp fold can undo its entire unilateral move.
-            # Restore only the missing normal displacement on active stencils;
-            # leave tangential smoothing and all remote vertices intact.
             direction = unit(goals)
             weight = np.asarray(p.sum(0)).ravel()
             progress = np.einsum("ni,ni->n", p @ (new - x), direction)
-            reserve = np.maximum(0.15 * (p @ radius).ravel(), 0.25 * np.maximum(progress, 0))
-            for _ in range(3):
-                deficit = np.maximum(0, np.einsum("ni,ni->n", goals - p @ (new - x), direction))
-                deficit = np.minimum(deficit, reserve)
-                new += (p.T @ (deficit[:, None] * direction)) / np.maximum(weight[:, None], 1e-12)
+            deficit = np.clip(np.linalg.norm(goals, axis=1) - progress, 0, (p @ radius).ravel() / 4)
+            local = (p.T @ (deficit[:, None] * direction)) / np.maximum(weight[:, None], 1e-12)
+            new += 0.5 * (local + adj @ local / degree)
+        if len(patch_edges):
+            new = _strain_limit(rest, new, patch_edges, repeats=6, support=mass)
         if len(walls):
             cr, cf, mapping, off, rep = carrier_data
             outer = new[rep].copy()
-            a, b = walls.T
-            inner = np.linalg.norm(move[b], axis=1) > np.linalg.norm(move[a], axis=1)
-            outer[mapping[a[inner]]] = x[a[inner]] + move[b[inner]]
+            front, back = walls.T
+            inner = np.linalg.norm(move[back], axis=1) > np.linalg.norm(move[front], axis=1)
+            outer[mapping[front[inner]]] = x[front[inner]] + move[back[inner]]
             _restore_walls(new, outer, cr, cf, mapping, off)
+        new = _damp_inversions(x, new, rest, faces)
+        candidate = quality(new)
+        if not improves(candidate):
+            for alpha in (0.5, 0.25):
+                trial = _damp_inversions(x, x + alpha * (new - x), rest, faces)
+                candidate = quality(trial)
+                if improves(candidate):
+                    new = trial
+                    break
+            else:
+                break
+        score = candidate
         active = np.any(new != x, axis=1)
         active |= (adj @ active.astype(float)) > 0
         x = new
         info["polish_sweeps"] += 1
-    return press_witnesses(field, rest, x, faces, samples.e, adj, walls, gap)
+    if score[0]:
+        trial = press_witnesses(field, rest, x, faces, samples.e, adj, walls, gap)
+        if trial is not x and improves(quality(trial)):
+            return trial
+    return x
 
 
 class S5:
     """Mode-aware welded clearance with exact rest audits on the exported topology."""
+
+    def _fallback(self, ctx, part, placement, w, reason):
+        source = placement.mesh
+        welded = replace(placement, mesh=source.with_vertices(w.vertices[w.inverse]))
+        result = S2().solve(ctx, part, welded)
+        gap = ctx.scale * ctx.config.gap_ratio
+        field = Field(
+            tuple(welded_surface(m) for m in ctx.colliders), ctx.target, part.over, gap=gap
+        )
+
+        def counts(y):
+            return np.array(
+                [field.count(Mesh(y, w.faces)), field.count(Mesh(y[w.inverse], source.faces))]
+            )
+
+        rest = w.vertices
+        y = result.mesh.vertices[w.first]
+        if part.mode in _RIGID:
+            # S2 only proposes translations. Do not retain a solution that
+            # needs independent, unchecked shifts of articulated instances.
+            shift = y - rest
+            plane = Sagittal(ctx)
+            if part.mode in ("hinge", "socket", "paired_rigid", "single_boot") or not np.allclose(
+                shift, shift[:1], rtol=0, atol=source.extent * 1e-10
+            ):
+                y = rest
+            else:
+                delta = shift.mean(0)
+                if plane.centered(source):
+                    delta -= (delta @ plane.side) * plane.side
+                y = rest + _limited(delta, min(0.035 * source.extent, 0.035))
+        else:
+            y = _damp_inversions(rest, y, rest, w.faces)
+        before = counts(rest)
+        y = _monotone_blend(rest, y, w.faces, counts, before, field)
+        fitted = welded.mesh.with_vertices(y[w.inverse])
+        violation = field.max_violation(y, edges(w.faces), w.faces, gap)
+        after = field.count(fitted)
+        return ContactReport(
+            fitted,
+            result.iterations,
+            violation,
+            {
+                **result.diagnostics,
+                "solver": "S2",
+                "fallback": reason,
+                "initial_crossings": int(before[1]),
+                "welded_initial_crossings": int(before[0]),
+                "rest_crossings": after,
+                "converged": after == 0 and violation <= ctx.scale * 1e-6,
+            },
+        )
+
+    def _separate_peer(self, ctx, part, field, geom, sagittal, enclosed, gap):
+        if getattr(self, "_body", None) is not ctx.body:
+            self._body, self._peers = ctx.body, []
+        key = (part.mode, enclosed)
+        center = sagittal.center(geom)
+        if abs(center @ sagittal.side - sagittal.mid) < 0.08 * geom.extent:
+            return None
+        preceding = {m.name for m in ctx.colliders[1:]} - set(part.over)
+        for name, mode, other, site, q, sdf, report in self._peers:
+            if (
+                name not in preceding
+                or key != mode
+                or (center @ sagittal.side - sagittal.mid) * (site @ sagittal.side - sagittal.mid)
+                >= 0
+            ):
+                continue
+            if next(sagittal.groups([other, geom])) != (0, 1):
+                continue
+            probes = center + (q - site) @ sagittal.reflection
+            if np.quantile(abs(field.ordered_sample(probes)[0] - sdf), 0.95) > 2 * gap:
+                continue  # Asymmetric local supports call for independent fits.
+            angle = -sagittal.reflection @ report["rotation_vector"]
+            t = sagittal.reflection @ report["translation_m"]
+            size = report["similarity_scale"]
+            v = geom.vertices
+            out = v + (v - v.mean(0)) @ (size * so3_exp(angle) - np.eye(3)).T + t
+            initial = field.count(geom)
+            if field.count(Mesh(out, geom.faces)) <= initial:
+                return (
+                    out,
+                    0,
+                    dict(
+                        report,
+                        rotation_vector=angle.tolist(),
+                        translation_m=t.tolist(),
+                        initial_crossings=initial,
+                        mirrored_attachment=True,
+                    ),
+                )
+        return None
 
     def solve(self, ctx, part, placement):
         mesh = placement.mesh
@@ -299,11 +481,7 @@ class S5:
             if not rigid and len(w.faces) > 25_000:
                 import fast_simplification  # noqa: F401
         except ImportError as exc:
-            welded = replace(placement, mesh=mesh.with_vertices(w.vertices[w.inverse]))
-            result = S2().solve(ctx, part, welded)
-            return replace(
-                result, diagnostics={**result.diagnostics, "solver": "S2", "fallback": str(exc)}
-            )
+            return self._fallback(ctx, part, placement, w, str(exc))
 
         previous = getattr(self, "_previous", {})
         current = {}
@@ -334,30 +512,58 @@ class S5:
                     labels[w.inverse[lo:hi]] = k
             elif part.mode == "paired_rigid":
                 _, labels = connected_components(graph(w.faces, len(x)), directed=False)
-            info["instances"] = []
-            steps = 0
+            meshes, subsets, pivots = [], [], []
             for label in np.unique(labels):
                 ids = np.flatnonzero(labels == label)
                 f = w.faces[labels[w.faces[:, 0]] == label]
                 if not len(f):
                     continue
-                pivot = ctx.target.center if part.mode in ("hinge", "socket") else x[ids].mean(0)
-                x[ids], used, report = fit_rigid(
-                    field,
-                    x[ids],
-                    np.searchsorted(ids, f),
-                    pivot,
-                    gap,
-                    n_iter,
-                    part.mode in ("hinge", "socket"),
-                    part.mode == "single_boot"
-                    or part.enclose is True
-                    or placement.diagnostics.get("minimum_scale", 0) > 0,
+                subsets.append(ids)
+                meshes.append(Mesh(x[ids], np.searchsorted(ids, f)))
+                pivots.append(
+                    ctx.target.center if part.mode in ("hinge", "socket") else x[ids].mean(0)
                 )
-                steps = max(steps, used)
-                info["instances"].append(report)
-                if rigid_frames is not None:
-                    rigid_frames[ids] = so3_exp(report["rotation_vector"])
+            sagittal = Sagittal(ctx)
+            info["instances"] = [None] * len(meshes)
+            steps = 0
+            enclosed = (
+                part.mode == "single_boot"
+                or part.enclose is True
+                or placement.diagnostics.get("minimum_scale", 0) > 0
+            )
+            grounded = part.mode == "single_boot" and not part.preplaced
+            separate = len(meshes) == 1 and part.mode not in ("socket", "hinge")
+            for group in sagittal.groups(meshes):
+                i = group[0]
+                ground = None
+                if grounded:
+                    # Measure the same material quantile as P0, including UV-split vertices.
+                    rows = [
+                        np.searchsorted(ids, w.inverse[np.isin(w.inverse, ids)])
+                        for ids in (subsets[j] for j in group)
+                    ]
+                    ground = (ctx.up, rows)
+                args = (gap, n_iter, part.mode in ("hinge", "socket"), enclosed, sagittal, ground)
+                if len(group) == 1:
+                    peer = (
+                        self._separate_peer(ctx, part, field, meshes[i], sagittal, enclosed, gap)
+                        if separate
+                        else None
+                    )
+                    solved = [
+                        peer
+                        or fit_rigid(field, meshes[i].vertices, meshes[i].faces, pivots[i], *args)
+                    ]
+                else:
+                    solved = fit_instances(
+                        field, [meshes[j] for j in group], [pivots[j] for j in group], *args
+                    )
+                for j, (v, used, report) in zip(group, solved):
+                    x[subsets[j]] = v
+                    steps = max(steps, used)
+                    info["instances"][j] = report
+                    if rigid_frames is not None:
+                        rigid_frames[subsets[j]] = so3_exp(report["rotation_vector"])
             info["initial_crossings"] = sum(i["initial_crossings"] for i in info["instances"])
         else:
             pairs = wall_pairs(w, part.wall_pairs)
@@ -367,22 +573,100 @@ class S5:
             pg = thickness[cKDTree(cr).query(pv)[1]] if coarse else thickness
             info.update(wall_pairs=len(pairs), proxy_faces=len(pf), used_proxy=coarse)
             e = edges(w.faces)
-            info["initial_crossings"] = field.audit(x, w.faces, e)[0]
+            initial = field.count(Mesh(x, w.faces))
+            info["initial_crossings"] = initial
             y, steps = _elastic(field, pv, pf, pg + gap, n_iter, tol)
-            outer = lift(pv, y, pf, cr, owner) if coarse else y
+            outer = lift(pv, y, pf, cr, owner, cf) if coarse else y
             off = w.vertices - cr[mapping]
             rep = (
                 np.arange(len(cr))
                 if not len(pairs)
                 else np.flatnonzero(~np.isin(np.arange(len(x)), pairs[:, 1]))
             )
-            if len(pairs):
-                _restore_walls(x, outer, cr, cf, mapping, off)
-            else:
-                x = outer.copy()
+
+            def restore(outer):
+                if not len(pairs):
+                    return outer
+                trial = np.empty_like(w.vertices)
+                _restore_walls(trial, outer, cr, cf, mapping, off)
+                return _damp_inversions(w.vertices, trial, w.vertices, w.faces)
+
+            x = restore(outer)
+            if coarse and initial:
+                lifted = field.count(Mesh(x, w.faces))
+                if lifted:
+                    trial = restore(
+                        continued_lift(field, pv, cr, cf, _Samples(pv, pf), pg + gap, n_iter)
+                    )
+                    a, b = e.T
+                    length = np.linalg.norm(w.vertices[a] - w.vertices[b], axis=1)
+                    valid = length > 0
+
+                    def strain(y):
+                        ratio = np.linalg.norm(y[a[valid]] - y[b[valid]], axis=1) / length[valid]
+                        return np.quantile(abs(ratio - 1), 0.99)
+
+                    if field.count(Mesh(trial, w.faces)) < min(lifted, initial) and strain(
+                        trial
+                    ) <= max(0.35, strain(x)):
+                        x = trial
             x = _polish(
                 field, w.vertices, x, w.faces, gap, pairs, (cr, cf, mapping, off, rep), tol, info
             )
+        initial = info["initial_crossings"]
+        split = len(w.vertices) != len(mesh.vertices)
+
+        def counts(y):
+            welded = field.count(Mesh(y, w.faces))
+            return np.array(
+                [welded, field.count(Mesh(y[w.inverse], mesh.faces)) if split else welded]
+            )
+
+        before = np.array(
+            [initial, field.count(Mesh(w.vertices[w.inverse], mesh.faces)) if split else initial]
+        )
+        info["welded_initial_crossings"], info["initial_crossings"] = map(int, before)
+        if rigid:
+            if np.any(counts(x) > before):
+                x = w.vertices.copy()
+                if rigid_frames is not None:
+                    rigid_frames[:] = np.eye(3)
+                for report in info["instances"]:
+                    report.update(
+                        similarity_scale=1.0,
+                        translation_m=[0.0] * 3,
+                        rotation_vector=[0.0] * 3,
+                        rotation_deg=0.0,
+                        indexed_backtrack=True,
+                    )
+            if (
+                separate
+                and abs(sagittal.center(meshes[0]) @ sagittal.side - sagittal.mid)
+                >= 0.08 * meshes[0].extent
+            ):
+                q = _subset(meshes[0].vertices, 384)
+                self._peers.append(
+                    (
+                        part.name,
+                        (part.mode, enclosed),
+                        meshes[0],
+                        sagittal.center(meshes[0]),
+                        q,
+                        field.ordered_sample(q)[0],
+                        info["instances"][0],
+                    )
+                )
+        else:
+            best = _monotone_blend(w.vertices, x, w.faces, counts, before, field)
+            if best is not x:
+                pressed = press_witnesses(
+                    field, w.vertices, best, w.faces, e, graph(w.faces, len(x)), pairs, gap
+                )
+                x = (
+                    pressed
+                    if pressed is not best and np.all(counts(pressed) <= counts(best))
+                    else best
+                )
         e = edges(w.faces)
         violation = field.max_violation(x, e, w.faces, gap)
         attrs = dict(mesh.attributes)

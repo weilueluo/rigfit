@@ -111,7 +111,7 @@ Use the same names on the CLI, for example `rigfit fit assembly.json -o raw.glb 
 
 ## Known limits
 
-- **Residual intersections on attached rigid armor.** `S5` bounds rigid translation (<= 3.5% of instance extent, capped at 35 mm) and scale (`[0.95, 1.15]`) so boots, saddles, and shoulder pods stay on their anatomical supports instead of ejecting into empty air. Residual crossings are measured and reported in `fit.json`.
+- **Residual intersections on attached rigid armor.** `S5` bounds rigid translation and scale (`[0.95, 1.15]`) to preserve attachment. The normal translation budget is 3.5% of instance extent (35 mm maximum); only outward trials that strictly reduce exact crossings may reach 6% (60 mm maximum). Residual crossings are measured and reported in `fit.json`.
 - **Static prop overlap.** On the seven-assembly CC0 set, `rigfit` reduced crossings on 6/7 assemblies; the tightly nested static prop (`pair07`) increased by 6 crossings (`15,711 → 15,717`).
 - **Sparse skin-solve time on dense Tripo meshes.** With `W2` (SciPy SuperLU), binding 3–4 parts of ~77k vertices each takes 410–605 s on CPU (versus 25–55 s for isolated `S5` contact). Install `.[cholespy]` and pass `--weights W3` when binding dense meshes in batch.
 - **glTF codec scope.** Supports indexed/non-indexed triangles, PBR maps, embedded/local PNG/JPEG textures, 4 or 8 skin influences, and joint TRS animation. Rejects morph targets, compressed primitives (Draco/Meshopt), and multi-skin scenes.

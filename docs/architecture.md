@@ -31,8 +31,8 @@ A single cloth solver behaves badly on hard-surface parts (crushing armor plates
 
 `S5` treats the two classes separately:
 
-- **Rigid modes** (`rigid`, `paired_rigid`, `single_boot`, `hinge`, `socket`, `cap`) fit one bounded proper similarity per instance: rotation `<= 6°`, uniform scale in `[0.95, 1.15]`, translation `<= min(3.5% of instance extent, 35 mm)` (and `<= 2%` transversely for boots and enclosing shells), penalized against drift and hover separation. If an enclosing part cannot clear the lower body within those bounds, it stays attached and reports the remaining crossings.
-- **Deformable modes** (`cloth`, `strap`, `chain`, `tube`, `tube_ik`) initialize coherent outward displacements using bounded forward exit rays (so an inner chest ray exits the torso rather than hitting a distant arm), solve local/global ARAP with adaptive anchors tied to the original rest geometry, and run up to four local polish sweeps. Meshes above 25,000 welded faces solve on a link-checked ~12,000-triangle proxy and lift offsets back to full resolution in local orthonormal frames.
+- **Rigid modes** (`rigid`, `paired_rigid`, `single_boot`, `hinge`, `socket`, `cap`) fit attachment-bounded proper similarities, sharing reflected parameters for mirrored instances and preserving the symmetry plane of midline parts. Rotation is at most 6° and scale lies in `[0.95, 1.15]`. The ordinary translation limit is `min(3.5% of instance extent, 35 mm)`; an outward fallback may use `min(6%, 60 mm)` only when exact crossings decrease. Boots and enclosing shells retain a 2% transverse limit. Infeasible fits report remaining crossings.
+- **Deformable modes** (`cloth`, `strap`, `chain`, `tube`, `tube_ik`) initialize coherent outward displacements using bounded exit rays, solve local/global ARAP with anchors tied to rest geometry, and backtrack newly inverted faces. Meshes above 25,000 welded faces solve on a link-checked ~12,000-triangle proxy. A continuous strain-limited material field is an alternative when the rotating-frame lift still crosses. At most eight smooth local polish sweeps retain non-regressing exact counts.
 
 ## Display culling vs. unculled QA
 

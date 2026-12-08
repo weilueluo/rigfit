@@ -45,13 +45,25 @@ def _region(ctx, part):
         span = np.maximum(span, np.ptp(np.vstack((joints, *ends)) @ basis, axis=0))
         # A joint head is the start, not necessarily the centre of its weighted region.
         site = t.center if part.anchor is not None else joints.mean(0)
-        center = 0.65 * center + 0.35 * site
+        if part.mode != "single_boot":
+            center = 0.65 * center + 0.35 * site
     return basis, center, span
 
 
 def _perpendicular(axis):
     a = unit(np.cross(axis, np.eye(3)[np.abs(axis).argmin()]))
     return np.stack((a, np.cross(axis, a)))
+
+
+def _surround(mask):
+    """Angular centers of distinct struts must enclose the origin, not one broad arc."""
+    starts = np.flatnonzero(mask & ~np.roll(mask, 1))
+    if len(starts) < 3 or mask.reshape(4, -1).any(1).sum() < 3:
+        return False
+    ends = np.flatnonzero(mask & ~np.roll(mask, -1))
+    length = ((ends[None, :] - starts[:, None]) % len(mask)).min(1)
+    centers = np.sort((starts + 0.5 * length) % len(mask))
+    return np.diff(np.r_[centers, centers[0] + len(mask)]).max() < len(mask) / 2
 
 
 def _cavity(ctx, part, surface, body, pivot, rotation, center):
@@ -86,8 +98,18 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center):
         .reshape(-1, 2)
         .sum(1)
     )
-    sections = []
+    sections, cage, partial = [], [], []
     for i, mask in enumerate(ok):
+        lining = mask & inward[i]
+        if (
+            0.20 <= mask.mean() < 0.65
+            and lining.sum() >= 0.70 * mask.sum()
+            and np.median(d[i, lining]) >= 0.15 * surface.scale
+        ):
+            if _surround(lining):
+                cage.append(i)
+            elif (lining & ~np.roll(lining, 1)).sum() >= 2:
+                partial.append(i)
         if mask.mean() < 0.65 or np.median(d[i, mask]) < 0.12 * surface.scale:
             continue
         if np.convolve(np.tile(~mask, 2).astype(int), np.ones(8, int), mode="valid").max() >= 8:
@@ -103,6 +125,22 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center):
         if abs(axis @ ctx.up) < 0.7 and not mask[np.argmin(world @ ctx.up)]:
             continue
         sections.append(i)
+    if len(cage) < 2:
+        # Staggered struts need not occlude the same directions at both
+        # heights. Two disconnected unilateral arcs still do not surround.
+        eligible = sorted(cage + partial)
+        for k, i in enumerate(eligible):
+            for j in eligible[k + 1 :]:
+                a, b = ok[i] & inward[i], ok[j] & inward[j]
+                # Each height must supply a distinct strut, not just
+                # repeat a subset of a single surrounding slice.
+                new_a = a & ~(b | np.roll(b, 1) | np.roll(b, -1))
+                new_b = b & ~(a | np.roll(a, 1) | np.roll(a, -1))
+                if new_a.any() and new_b.any() and _surround(a | b):
+                    cage.extend((i, j))
+        cage = sorted(set(cage))
+    if len(cage) >= 2:
+        sections.extend(cage)
     if len(sections) < 2:
         return False, 0.0, 0.0
     # Size only against a local, anatomically referenced ring. A long hem
@@ -118,8 +156,21 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center):
     widths = np.minimum(widths, np.where(local_width > ctx.scale * 1e-8, local_width, np.inf))
     diam = d[sections, :16] + d[sections, 16:]
     estimates = []
-    for ring in diam:
+    for i, ring in zip(sections, diam):
         valid = np.isfinite(ring) & np.isfinite(widths) & (ring > surface.scale * 1e-6)
+        if i in cage:
+            mask = ok[i] & inward[i]
+            both = mask[:16] & mask[16:] & valid
+            if both.any():
+                estimates.append(
+                    np.median((widths[both] + 2 * ctx.scale * ctx.config.gap_ratio) / ring[both])
+                )
+            elif np.isfinite(widths).any():
+                estimates.append(
+                    (np.median(widths[np.isfinite(widths)]) + 2 * ctx.scale * ctx.config.gap_ratio)
+                    / (2 * np.quantile(d[i, mask], 0.375))
+                )
+            continue
         if valid.sum() >= 4:
             estimates.append(
                 np.quantile(
@@ -200,6 +251,24 @@ def _arch_scale(
     return scale, depth / max(np.ptp(cloud @ n), np.finfo(float).tiny)
 
 
+def _shaft(points, basis):
+    p = points @ basis
+    h = p[:, 2]
+    shaft = p[h >= h.min() + 0.6 * np.ptp(h), :2]
+    lo, hi = np.quantile(shaft, [0.025, 0.975], axis=0)
+    center = (lo + hi) / 2
+    toe = p[h <= h.min() + 0.3 * np.ptp(h), :2].mean(0) - center
+    return center, hi - lo, toe, np.quantile(h, [0.005, 0.975])
+
+
+def _layer_cost(lower, q, n, body_depth, region, gap):
+    """Local material between the seat and the base, including crossed lower sheets."""
+    far = region + gap
+    top = np.maximum.reduce([far - s.rays(q + far * n, -n) for s in lower])
+    between = np.minimum(np.maximum(0, top + body_depth), region)
+    return (np.mean(between) + 2 * np.mean(np.maximum(0, top + gap))) / region
+
+
 def prior(ctx, part, mesh):
     target, up, forward = ctx.target, ctx.up, ctx.forward
     basis, center, ext = _region(ctx, part)
@@ -232,7 +301,16 @@ def prior(ctx, part, mesh):
     if target.joint is not None and ctx.skeleton is not None:
         heads = (ctx.palette @ np.linalg.inv(ctx.skeleton.inverse_bind_matrices))[:, :3, 3]
         ceiling = np.max(heads[list(target.chain or (target.joint,))] @ up)
-    best = None
+    candidates = []
+    probe = _sample(points, 384)
+    boot = part.mode == "single_boot"
+    if boot:
+        target_shaft, target_widths, target_toe, target_height = _shaft(target.points, basis)
+        toe_direction = (
+            unit(target_toe)
+            if np.linalg.norm(target_toe) > 0.03 * region
+            else forward @ basis[:, :2]
+        )
     for i, native_up in enumerate((np.eye(3)[2], np.eye(3)[1])):
         fwd = np.array([0, -1, 0]) if i == 0 else np.array([0, 0, 1])
         if part.source_forward is not None:
@@ -249,9 +327,15 @@ def prior(ctx, part, mesh):
             sizes = np.ptp(x @ basis, axis=0)
             main = int(sizes.argmax())
             s = np.clip(ext[main], 0.75 * region, 1.35 * region) / sizes[main]
-            if part.mode == "single_boot":
-                valid = sizes > mesh.extent * 1e-8
-                s = np.median((ext / np.where(valid, sizes, 1))[valid])
+            if boot:
+                # Use full-resolution quantiles for the sole; never let a long toe
+                # determine where the shaft sits on the limb.
+                shaft, widths, toe, height = _shaft((v - pivot) @ r.T, basis)
+                valid = widths > mesh.extent * 1e-8
+                s = max(
+                    np.max((target_widths[valid] + 2 * gap) / widths[valid], initial=0),
+                    np.ptp(target_height) / max(np.ptp(height), mesh.extent * 1e-8),
+                )
             enclosed, floor, openings = _cavity(ctx, part, shell, body, pivot, r, center)
             hanging = (
                 cloth
@@ -267,7 +351,6 @@ def prior(ctx, part, mesh):
                 continue
             aspect = np.linalg.norm(((s * sizes - ext) / region)[: 2 if hanging else 3])
             side = r.T @ basis[:, 0]
-            probe = _sample(points, 384)
             reflected = probe - 2 * (probe @ side)[:, None] * side
             sym = np.quantile(tree.query(reflected)[0], 0.85) / mesh.extent
             horizontal = np.maximum(sizes[:2], mesh.extent * 1e-4)
@@ -276,14 +359,9 @@ def prior(ctx, part, mesh):
                 target_width[0] / target_width[1]
             )
             shape = 0.20 * aspect + 6 * sym + 0.18 * abs(ratio) - 0.2 * openings
-            if part.mode == "single_boot":
-                h = x @ up
-                toe = x[h <= h.min() + 0.3 * np.ptp(h)].mean(0) - x[
-                    h >= h.max() - 0.3 * np.ptp(h)
-                ].mean(0)
-                toe -= up * (toe @ up)
+            if boot:
                 if np.linalg.norm(toe) > 0.03 * mesh.extent:
-                    shape += 1 - unit(toe) @ forward
+                    shape += 1 - unit(toe) @ toe_direction
             paired = part.mode == "paired_rigid"
             if paired:
                 shape += 1 - sizes[0] / sizes.max()
@@ -304,6 +382,11 @@ def prior(ctx, part, mesh):
                 if hanging or (enclosed and abs(axis @ up) > 0.6 and s * sizes[2] > 1.4 * ext[2]):
                     top = np.quantile(target.points @ up, 0.97)
                     c += (top - c @ up - s * np.quantile(x @ up, 0.90)) * up
+                if boot:
+                    c = (
+                        np.r_[target_shaft - s * shaft, target_height[0] - gap / 2 - s * height[0]]
+                        @ basis.T
+                    )
                 if seated:
                     underside = contact_level(shell, pivot, r.T @ n, points)
                     fit_scale, arch = _arch_scale(
@@ -327,14 +410,39 @@ def prior(ctx, part, mesh):
                 loss = shape + (np.mean(abs(d)) + 2 * np.mean(np.maximum(-d, 0))) / region
                 if seated:
                     loss += 0.25 * np.ptp(x @ n) / mesh.extent + 0.12 * abs(axis @ n) - 0.4 * arch
-                # Topology is not a soft size threshold. Prefer a real coaxial
-                # cavity over placing a different orientation outside the body.
-                key = (not (enclosed or arch > 0.15), loss)
-                if best is None or key < best[0]:
-                    best = (key, affine(r, fit_scale, c, pivot), floor, hanging and not enclosed)
-    if best is None:
+                    if lower:
+                        loss += _layer_cost(lower, q, n, (q - hit.points) @ n, region, gap)
+                        # A small embedded corner is easily hidden by an otherwise
+                        # well-supported broad face. Score the depth of its contact
+                        # tail against the union, not the area of thin sheets alone.
+                        clearance = np.minimum.reduce(
+                            [
+                                body.signed_distance(q, closest=hit),
+                                *(layer.signed_distance(q) for layer in lower),
+                            ]
+                        )
+                        depth = np.maximum(0, gap - clearance)
+                        loss += (depth.max() + np.quantile(depth, 0.95)) / region
+                candidates.append(
+                    (
+                        sym,
+                        enclosed or arch > 0.15,
+                        loss,
+                        affine(r, fit_scale, c, pivot),
+                        floor,
+                        hanging and not enclosed,
+                    )
+                )
+    if not candidates:
         raise ValueError("degenerate part orientation or target region")
-    _, mat, floor, hanging = best
+    best_sym = min(row[0] for row in candidates)
+
+    def rank(row):
+        sym, coaxial, loss = row[:3]
+        broken = best_sym < 0.02 and sym > max(0.04, 3 * best_sym)
+        return broken, not coaxial, loss
+
+    _, _, _, mat, floor, hanging = min(candidates, key=rank)
     if hanging:
         # A lower joint ceiling locates the attachment; it is not evidence for
         # flipping a front/back support or choosing a different native up axis.

@@ -1,14 +1,86 @@
 """Contact fields, material witnesses and detail-preserving proxy correspondence."""
 
 import numpy as np
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from rigfit.core.bvh import Surface
 from rigfit.core.predicates import crossing_pairs
-from rigfit.core.topology import edges, unit, vertex_normals
+from rigfit.core.topology import edges, face_normals, graph, unit, vertex_normals
 from rigfit.core.types import Mesh
 
 from .contact import _rotations
+
+
+def _inverted_faces(rest, x, faces):
+    n = face_normals(rest, faces, normalize=False)
+    m = face_normals(x, faces, normalize=False)
+    return n.any(1) & (np.einsum("ni,ni->n", n, m) <= 0)
+
+
+def _damp_inversions(prev, trial, rest, faces, trust=None):
+    """Local step backtracking; include incident faces affected by each new step."""
+    normal = face_normals(rest, faces, normalize=False)
+
+    def area(x):
+        return np.einsum("ni,ni->n", normal, face_normals(x, faces, normalize=False))
+
+    inverted = (area(trial) <= 0) & normal.any(1)
+    if not inverted.any():
+        return trial
+    previous = area(prev)
+    valid = previous > 0
+    bad = inverted & valid
+    if not bad.any():
+        return trial
+    x = trial.copy()
+    # First unfold in the tangent plane. Unlike scaling displacements from
+    # rest, the signed-area gradient preserves a patch's coherent translation.
+    for _ in range(8):
+        tri = faces[bad]
+        a, b, c = x[tri].transpose(1, 0, 2)
+        n = normal[bad]
+        g = np.stack((np.cross(b - c, n), np.cross(c - a, n), np.cross(a - b, n)), axis=1)
+        residual = 0.1 * previous[bad] - np.einsum("ni,ni->n", n, np.cross(b - a, c - a))
+        denom = np.einsum("nij,nij->n", g, g)
+        shift = np.divide(residual, denom, out=np.zeros_like(denom), where=denom > 0)
+        ids, inv, degree = np.unique(tri.ravel(), return_inverse=True, return_counts=True)
+        correction = np.zeros((len(ids), 3))
+        np.add.at(correction, inv, (shift[:, None, None] * g).reshape(-1, 3))
+        # A collapsed trial has no reliable area gradient.
+        bound = np.max(np.linalg.norm(prev[tri] - prev[tri[:, [1, 2, 0]]], axis=2), axis=1)
+        limit = np.full(len(ids), np.inf)
+        np.minimum.at(limit, inv, np.repeat(bound / 4, 3))
+        correction /= degree[:, None]
+        correction *= np.minimum(1, limit / np.maximum(np.linalg.norm(correction, axis=1), 1e-30))[
+            :, None
+        ]
+        x[ids] += correction
+        if trust is not None:
+            step = x[ids] - prev[ids]
+            x[ids] = prev[ids] + step * np.minimum(
+                1, trust[ids] / np.maximum(np.linalg.norm(step, axis=1, keepdims=True), 1e-30)
+            )
+        bad = (area(x) <= 0) & valid
+        if not bad.any():
+            return x
+    trial = x.copy()
+    alpha = np.ones(len(x))
+    for _ in range(16):
+        ids = np.unique(faces[bad])
+        a = alpha[ids] * 0.5
+        alpha[ids] = np.where(a >= 0.125, a, 0)
+        x[ids] = prev[ids] + alpha[ids, None] * (trial[ids] - prev[ids])
+        bad = (area(x) <= 0) & valid
+        if not bad.any():
+            return x
+    # A chain of adjoining slivers can propagate beyond the bisection budget.
+    # Each pass freezes at least one more vertex; unrelated material stays put.
+    while bad.any():
+        ids = np.unique(faces[bad])
+        x[ids] = prev[ids]
+        bad = (area(x) <= 0) & valid
+    return x
 
 
 def _intercepts(seg, tri):
@@ -45,6 +117,9 @@ class Field:
         self.axis = unit(target.axis)
         self.gap = gap
         self.over = [i for i, m in enumerate(obstacles) if i and m.name in over]
+
+    def reach(self, i):
+        return max(4 * self.gap, min(0.045 * self.surfaces[i].scale, 0.06))
 
     def count(self, mesh):
         e = edges(mesh.faces)
@@ -92,9 +167,9 @@ class Field:
                     radius = np.linalg.norm(vertices - center[:, None], axis=2)
                     keep = np.max(sd[ids] - radius, axis=1) < minimum + eps
                     # Ordering a thin sheet is local and not a Lipschitz SDF.
-                    reach = 3 * self.gap
-                    if minimum >= -reach:
-                        for k in self.over:
+                    for k in self.over:
+                        reach = self.reach(k)
+                        if minimum >= -reach:
                             lo, hi = self.bounds[k]
                             keep |= ((center >= lo - reach) & (center <= hi + reach)).all(1)
                 if keep.any():
@@ -105,8 +180,8 @@ class Field:
         if not self.over or not len(x):
             return sd, normal
         base = self.surfaces[0]
-        reach = 3 * self.gap
         for i in self.over:
+            reach = self.reach(i)
             low, high = self.bounds[i]
             ix = np.flatnonzero(((x >= low - reach) & (x <= high + reach)).all(1))
             if not len(ix):
@@ -121,7 +196,13 @@ class Field:
             cosine = np.einsum("ni,ni->n", n, guide)
             # Only a local, transverse superposed sheet supplies an ordering
             # constraint. Grazing hits and unrelated named layers are not walls.
-            near = (h > 0) & (abs(cosine) > 0.25)
+            near = (h > 0) & (cosine > 0.2)
+            if near.any():
+                # The ray must meet the local sheet, not a farther wall of
+                # the same hollow garment above a nearer material surface.
+                hit = surf.closest(x[ix[near]])
+                distance = np.linalg.norm(x[ix[near]] - hit.points, axis=1)
+                near[near] = h[near] * cosine[near] <= distance + 2 * self.gap
             use = ix[near]
             ordered = -h[near] * abs(cosine[near])
             stronger = ordered < sd[use]
@@ -145,7 +226,7 @@ class Field:
             t, faces = base.raycast(p[ids], radial[ids])
             cosine = np.einsum("ni,ni->n", base.normals[faces], radial[ids])
             distance = t + gap / np.maximum(cosine, 0.25)
-            good = (cosine > 0) & (distance < 2.2 * length[ids])
+            good = (cosine > 0) & (distance <= np.minimum(2 * length[ids], 0.08 * base.scale))
             move[ids[good]] = radial[ids[good]] * distance[good, None]
         return move
 
@@ -239,7 +320,28 @@ def carrier(w, pairs):
     return w.vertices[used], f, inverse, thickness
 
 
-def lift(rest, solved, faces, fine, owner=None):
+def _coherent_reference(rest, trial, faces):
+    """Best bounded affine stretch per island. An SPD stretch cannot reverse a face."""
+    n, labels = connected_components(graph(faces, len(rest)), directed=False)
+    order = np.argsort(labels, kind="stable")
+    reference = rest.copy()
+    for ids in np.split(order, np.cumsum(np.bincount(labels))[: n - 1]):
+        v = rest[ids]
+        move = trial[ids] - v
+        if not move.any():
+            continue
+        center = v - v.mean(0)
+        change = np.linalg.lstsq(center, move - move.mean(0), rcond=1e-8)[0]
+        values, basis = np.linalg.eigh((change + change.T) / 2)
+        fitted = move.mean(0) + center @ ((basis * np.clip(values, -0.15, 0.25)) @ basis.T)
+        radius = np.linalg.norm(move, axis=1).max()
+        reference[ids] += fitted * min(
+            1.0, radius / max(np.linalg.norm(fitted, axis=1).max(), 1e-30)
+        )
+    return _damp_inversions(rest, reference, rest, faces)
+
+
+def lift(rest, solved, faces, fine, owner=None, fine_faces=None):
     surface = Surface(Mesh(rest, faces))
     hit = surface.closest(fine)
     if owner is not None:
@@ -260,4 +362,18 @@ def lift(rest, solved, faces, fine, owner=None):
     u[:, :, -1] *= np.linalg.det(u @ vt)[:, None]
     offset = fine - hit.points
     rotated = np.einsum("nij,nj->ni", u @ vt, offset)
-    return np.einsum("ni,nij->nj", hit.barycentric, solved[tri]) + rotated
+    base = np.einsum("ni,nij->nj", hit.barycentric, solved[tri])
+    lifted = base + rotated
+    if fine_faces is not None:
+        bad = _inverted_faces(fine, lifted, fine_faces)
+        if bad.any():
+            ids = np.unique(fine_faces[bad])
+            plain = lifted.copy()
+            plain[ids] = base[ids] + offset[ids]
+            if _inverted_faces(fine, plain, fine_faces).sum() < bad.sum():
+                lifted = plain
+            # Damp frame residuals around the coherent solved motion rather
+            # than erasing a whole translated panel to fix one fine sliver.
+            ref = _coherent_reference(fine, lifted, fine_faces)
+            lifted = _damp_inversions(ref, lifted, fine, fine_faces)
+    return lifted

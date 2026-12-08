@@ -107,3 +107,72 @@ def test_pose_harmonization_translates_whole_plate(context, humanoid, box):
         np.broadcast_to(row["shift_m"], m.vertices.shape),
         atol=1e-8,
     )
+
+
+def test_sagittal_harmonization_never_pushes_a_seated_plate_sideways(context, humanoid, box):
+    from dataclasses import replace
+
+    from rigfit.stages.skinning import _harmonize
+
+    pose = humanoid.skeleton.rest_local.copy()
+    pose[2, 0, 3] += 0.08
+    m = box((0, 0, 1.76), (0.5, 0.2, 0.04))
+    spec = PartSpec("panel", m, bone="Hips", mode="rigid")
+    ctx = context(humanoid, spec, config=FitConfig(poses=(pose,)))
+    joints = np.zeros(len(m.vertices), int)
+    bump = box((0.15, 0, 1.74), (0.18, 0.16, 0.03))
+    y, _ = _harmonize(replace(ctx, posed_colliders=tuple((bump,) for _ in ctx.poses)), m, joints)
+    np.testing.assert_array_equal(y[:, 0], m.vertices[:, 0])
+    assert np.linalg.norm(y - m.vertices, axis=1).max() <= 0.006
+    # Fitting-pose penetration alone is not a reason to translate anything.
+    y, _ = _harmonize(
+        replace(ctx, colliders=(bump,), posed_colliders=tuple((bump,) for _ in ctx.poses)),
+        m,
+        joints,
+    )
+    np.testing.assert_array_equal(y, m.vertices)
+
+
+def test_branch_restricted_donor_follows_kinematics_not_the_nearest_arm(context, box):
+    from conftest import _rig
+
+    names = tuple(f"j{i}" for i in range(10))
+    heads = [
+        (0, 0, 0.4),
+        (0, 0, 1),
+        (0, 0, 1.02),
+        (0.32, 0, 1),
+        (0.62, 0, 0.95),
+        (0, 0, 1.02),
+        (-0.32, 0, 1),
+        (-0.62, 0, 0.95),
+        (0.19, 0, 0.39),
+        (0.19, 0, 0.16),
+    ]
+    base = _rig(box, names, [-1, 0, 1, 2, 3, 1, 5, 6, 0, 8], heads)
+    for xyz, pool, allowed, expected in (
+        ((0.57, -0.16, 0.94), (1, 2, 5), (0, 1, 2, 5), (1, 2, 5)),
+        ((0.19, -0.16, 0.39), (0, 1), (0, 1, 2, 5, 8), (8,)),
+        ((0.62, -0.16, 0.95), (3, 4), (1, 2, 3, 4), (4,)),
+    ):
+        m = box(xyz, (0.12, 0.025, 0.10))
+        p = PartSpec("panel", m, mode="drape", bones=tuple(names[i] for i in pool))
+        rows = _transfer(W2(), context(base, p), p, m).mesh.skin.dense(len(names))
+        assert not rows[:, np.setdiff1d(np.arange(len(names)), allowed)].any()
+        assert rows[:, expected].sum() > 0
+
+
+def test_bilateral_weight_field_matches_reflected_joints_not_indices(context, humanoid, box):
+    from rigfit.stages.skinning import _bilateral_weights, _bones
+
+    mesh = box((0, 0, 0.15), (0.55, 0.15, 0.25))
+    ctx = context(humanoid, PartSpec("panel", mesh))
+    v = mesh.vertices
+    head, tail = _bones(ctx)
+    w = np.zeros((len(v), len(head)))
+    left = v[:, 0] > 0
+    w[left, 3], w[~left, 4] = 0.8, 0.1
+    w[:, 0] = 1 - w.sum(1)
+    w = _bilateral_weights(ctx, mesh, head, tail, np.array([True, False, False, True, True]), w)
+    np.testing.assert_allclose(w[left, 3], 0.45, atol=1e-6)
+    np.testing.assert_allclose(w[~left, 4], 0.45, atol=1e-6)
