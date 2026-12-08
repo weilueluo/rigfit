@@ -204,7 +204,7 @@ def _depth(ctx, m, mat, view, radius):
 def _tube(ctx, part, fitted):
     """Transport axial sections to a joint polyline using shortest-arc frame updates."""
     chain = ctx.target.chain
-    if not chain or part.preplaced:
+    if not part.bone_chain or not chain or part.preplaced:
         return fitted
     sk = ctx.skeleton
     heads = (ctx.palette @ np.linalg.inv(sk.inverse_bind_matrices))[:, :3, 3]

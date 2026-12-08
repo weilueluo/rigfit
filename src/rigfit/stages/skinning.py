@@ -364,9 +364,9 @@ class W0:
                 else fallback.copy()
             )
             np.maximum(w, 0, out=w)
-            if part.mode == "chain":
+            if part.mode == "chain" and part.bone_chain:
                 w = _chain(ctx, x, w, head, tail, hit)
-            elif part.mode == "strap" and len(ctx.target.chain) >= 2:
+            elif part.mode == "strap" and part.bone_chain and len(ctx.target.chain) >= 2:
                 a, b = ctx.target.chain[0], ctx.target.chain[-1]
                 axis = head[b] - head[a]
                 if not axis.any():

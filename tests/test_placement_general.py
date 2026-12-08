@@ -142,3 +142,10 @@ def test_paired_components_and_forward_reflection(context, humanoid, box):
         v = out.mesh.vertices[lo:hi]
         toe = v[len(a.vertices) :].mean(0) - v[: len(a.vertices)].mean(0)
         assert toe @ ctx.forward > 0 and toe @ ctx.up < 0
+
+
+def test_unordered_region_does_not_invent_an_ik_path(context, humanoid, box):
+    m = box(size=(0.12, 0.18, 0.35))
+    p = PartSpec("part", m, mode="tube_ik", bones=("LeftFoot", "RightFoot"))
+    placed = P0().place(context(humanoid, p), p, m, VisionResult(()))
+    np.testing.assert_allclose(placed.mesh.vertices, transform_mesh(m, placed.transform).vertices)
