@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-label="rigfit layered architecture">
+  <defs>
+    <style>
+      .bg { fill: #0f172a; }
+      .panel { fill: #162133; stroke: #2c3e55; stroke-width: 1.5; rx: 10; }
+      .core { fill: #102a2e; stroke: #2dd4bf; stroke-width: 1.8; rx: 10; }
+      .stage { fill: #1e293b; stroke: #475569; stroke-width: 1.2; rx: 7; }
+      .stage-hi { fill: #133137; stroke: #2dd4bf; stroke-width: 1.4; rx: 7; }
+      .plugin { fill: #1e2438; stroke: #64748b; stroke-width: 1.2; rx: 7; stroke-dasharray: 4 3; }
+      .bridge { fill: #1b2230; stroke: #64748b; stroke-width: 1.2; rx: 8; stroke-dasharray: 5 3; }
+      .kicker { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #5eead4; letter-spacing: 1.2px; }
+      .title { font: 700 18px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #f1f5f9; }
+      .label { font: 600 13px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #e2e8f0; }
+      .sub { font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; }
+      .note { font: 400 11px system-ui, -apple-system, Segoe UI, Roboto, sans-serif; fill: #94a3b8; }
+      .arrow { stroke: #64748b; stroke-width: 1.6; fill: none; marker-end: url(#ah); }
+      .arrow-hi { stroke: #2dd4bf; stroke-width: 1.8; fill: none; marker-end: url(#ah-hi); }
+    </style>
+    <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+    </marker>
+    <marker id="ah-hi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf" />
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1120" height="520" rx="12" />
+
+  <!-- Header -->
+  <text x="28" y="34" class="kicker">RIGFIT ARCHITECTURE · IMPORT-LINTER ENFORCED (6 CONTRACTS)</text>
+  <text x="28" y="58" class="title">Pure geometry core, Protocol ports, entry-point plugins</text>
+  <text x="1092" y="56" text-anchor="end" class="sub">Apache-2.0 · NumPy + SciPy core · no bpy / torch / igl</text>
+
+  <!-- Inputs -->
+  <rect class="panel" x="28" y="82" width="196" height="202" />
+  <text x="44" y="106" class="kicker">INPUTS</text>
+  <rect class="stage" x="42" y="118" width="168" height="44" />
+  <text x="54" y="137" class="label">Base + part meshes</text>
+  <text x="54" y="153" class="sub">GLB · glTF · OBJ · STL · PLY</text>
+
+  <rect class="stage" x="42" y="172" width="168" height="44" />
+  <text x="54" y="191" class="label">Assembly manifest</text>
+  <text x="54" y="207" class="sub">anchors · layers · sockets</text>
+
+  <rect class="plugin" x="42" y="226" width="168" height="44" />
+  <text x="54" y="245" class="label">Optional views</text>
+  <text x="54" y="261" class="sub">masks · 4-view · local ONNX</text>
+
+  <!-- Pipeline -->
+  <rect class="panel" x="248" y="82" width="612" height="202" />
+  <text x="266" y="106" class="kicker">PIPELINE ORCHESTRATION · rigfit.pipeline.engine</text>
+
+  <!-- Stage boxes -->
+  <rect class="stage" x="264" y="124" width="104" height="72" />
+  <text x="316" y="148" text-anchor="middle" class="label">1. Place</text>
+  <text x="316" y="166" text-anchor="middle" class="sub">P0 prior</text>
+  <text x="316" y="182" text-anchor="middle" class="sub">P1–P3 views</text>
+
+  <rect class="stage-hi" x="384" y="124" width="108" height="72" />
+  <text x="438" y="148" text-anchor="middle" class="label">2. Contact</text>
+  <text x="438" y="166" text-anchor="middle" class="sub">S5 welded</text>
+  <text x="438" y="182" text-anchor="middle" class="sub">S2 / S0</text>
+
+  <rect class="stage" x="508" y="124" width="104" height="72" />
+  <text x="560" y="148" text-anchor="middle" class="label">3. Weights</text>
+  <text x="560" y="166" text-anchor="middle" class="sub">W2 SuperLU</text>
+  <text x="560" y="182" text-anchor="middle" class="sub">W3 / W0</text>
+
+  <rect class="stage" x="628" y="124" width="104" height="72" />
+  <text x="680" y="148" text-anchor="middle" class="label">4. Cull</text>
+  <text x="680" y="166" text-anchor="middle" class="sub">C2 pose ray</text>
+  <text x="680" y="182" text-anchor="middle" class="sub">C1 / C0</text>
+
+  <rect class="stage" x="748" y="124" width="96" height="72" />
+  <text x="796" y="148" text-anchor="middle" class="label">5. QA</text>
+  <text x="796" y="166" text-anchor="middle" class="sub">exact hits</text>
+  <text x="796" y="182" text-anchor="middle" class="sub">unculled ref</text>
+
+  <!-- Stage arrows -->
+  <line class="arrow-hi" x1="368" y1="160" x2="382" y2="160" />
+  <line class="arrow-hi" x1="492" y1="160" x2="506" y2="160" />
+  <line class="arrow-hi" x1="612" y1="160" x2="626" y2="160" />
+  <line class="arrow-hi" x1="732" y1="160" x2="746" y2="160" />
+
+  <!-- Layer 2 Presets & Plugins bar inside pipeline -->
+  <rect class="plugin" x="264" y="212" width="580" height="56" />
+  <text x="278" y="233" class="kicker">LAYER 2 · PRESETS &amp; ENTRY-POINT PLUGINS (rigfit.ports.registry)</text>
+  <text x="278" y="253" class="sub">Presets: generic · humanoid · quadruped   |   7 plugin groups via importlib.metadata entry_points</text>
+
+  <!-- Outputs -->
+  <rect class="panel" x="884" y="82" width="208" height="202" />
+  <text x="900" y="106" class="kicker">OUTPUTS</text>
+
+  <rect class="stage-hi" x="898" y="118" width="180" height="44" />
+  <text x="910" y="137" class="label">fitted.glb</text>
+  <text x="910" y="153" class="sub">PBR · UVs · skins · clips</text>
+
+  <rect class="stage" x="898" y="172" width="180" height="44" />
+  <text x="910" y="191" class="label">fitted.unculled.glb</text>
+  <text x="910" y="207" class="sub">full base for QA checks</text>
+
+  <rect class="stage" x="898" y="226" width="180" height="44" />
+  <text x="910" y="245" class="label">fit.json report</text>
+  <text x="910" y="261" class="sub">crossings · strain · seam</text>
+
+  <!-- Input/Output connectors -->
+  <line class="arrow" x1="224" y1="160" x2="246" y2="160" />
+  <line class="arrow" x1="860" y1="160" x2="882" y2="160" />
+
+  <!-- Ports bar -->
+  <rect class="panel" x="28" y="302" width="1064" height="58" />
+  <text x="44" y="324" class="kicker">PORTS · rigfit.ports.protocols (typing.Protocol, imports only rigfit.core)</text>
+  <text x="44" y="344" class="sub">Codec  ·  Preset  ·  VisionProvider  ·  PlacementSolver  ·  ContactSolver  ·  WeightSolver  ·  CullingSolver</text>
+
+  <!-- Layer 1 Core -->
+  <rect class="core" x="28" y="378" width="760" height="116" />
+  <text x="44" y="402" class="kicker">LAYER 1 · SPECIES-AGNOSTIC CORE · rigfit.core (depends on zero adapters or host packages)</text>
+  <text x="44" y="426" class="label">Frozen data types &amp; numerical geometry kernels</text>
+  <text x="44" y="448" class="sub">types.py      Mesh · Skeleton · SkinWeights · AssemblySpec · FitConfig (metres, +Z up, -Y fwd)</text>
+  <text x="44" y="466" class="sub">predicates.py Exact closed-set edge/triangle intersections · winding.py Solid-angle &amp; dipole GWN</text>
+  <text x="44" y="484" class="sub">bvh.py        Surface distance / rays (SciPy fallback or Open3D CPU) · topology.py Weld &amp; scatter</text>
+
+  <!-- External Host Bridges -->
+  <rect class="bridge" x="808" y="378" width="284" height="116" />
+  <text x="824" y="402" class="kicker">OPTIONAL HOST BRIDGES (OUTSIDE WHEEL)</text>
+  <text x="824" y="426" class="label">bridges/rigfit-blender</text>
+  <text x="824" y="443" class="sub">GPL-3.0-or-later · subprocess CLI</text>
+  <text x="824" y="467" class="label">bridges/rigfit-unreal</text>
+  <text x="824" y="484" class="sub">Apache-2.0 · Unreal Editor import</text>
+
+  <!-- Vertical dependency arrows -->
+  <line class="arrow" x1="554" y1="284" x2="554" y2="300" />
+  <line class="arrow-hi" x1="408" y1="360" x2="408" y2="376" />
+</svg>
