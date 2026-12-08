@@ -209,6 +209,96 @@ def test_pinched_sleeve_warm_start_relieves_depth_without_splaying(context, cyli
     assert (np.ptp(x, axis=0) / np.ptp(v, axis=0)).max() < 1.12
 
 
+def test_warm_start_is_local_to_each_connected_panel(context, box):
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_support import warm_start
+
+    body = box()
+    panels = [
+        box((x, 0, z), (0.19, 0.2, 0.13)) for x, z in [(-0.25, 0.46), (0, -0.51), (0.25, 0.68)]
+    ]
+    m = join_meshes(panels)
+    field = Field((body,), context(body, PartSpec("part", m)).target)
+
+    def escape(panel):
+        return warm_start(field, panel.vertices, panel.faces, np.full(len(panel.vertices), 0.002))
+
+    first, second, clear = np.split(escape(m), 3)
+    for moved, panel in zip((first, second), panels):
+        np.testing.assert_allclose(moved, escape(panel), atol=1e-12)
+        assert not np.allclose(moved, panel.vertices)
+    np.testing.assert_array_equal(clear, panels[-1].vertices)
+    loose = np.array([[0, 0, 0.49], [0, 0, 0.7]])
+    out = escape(Mesh(np.vstack((m.vertices, loose)), m.faces))[-2:]
+    assert out[0, 2] >= 0.5
+    np.testing.assert_array_equal(out[1], loose[1])
+
+
+def test_rigid_enclosure_can_expand_without_raising_its_terminal_rim(context, cylinder):
+    from rigfit import Asset, Skeleton
+
+    pytest.importorskip("open3d")
+    body = cylinder(radius=0.41, height=0.6)
+    raw = cylinder(radius=0.4, height=0.74)
+    v = raw.vertices[:-2] - [0, 0, 0.11]
+    f = raw.faces[(raw.faces < len(v)).all(1)].copy()
+    peak = len(v) // 2
+    v[peak + 1 :, 2] -= 0.02
+    # A seam at the highest corner changes the exported q98, but not the welded q98.
+    i, j = np.where(f == peak)
+    f[i[1:], j[1:]] = len(v) + np.arange(len(i) - 1)
+    m = Mesh(np.vstack((v, np.repeat(v[[peak]], len(i) - 1, axis=0))), f)
+    local = np.repeat(np.eye(4)[None], 2, axis=0)
+    local[1, 2, 3] = 0.26
+    p = PartSpec("part", m, mode="rigid", bone="a", enclose=True, preplaced=True)
+    ctx = context(Asset((body,), Skeleton(("a", "b"), [-1, 0], local)), p)
+    out = S5().solve(ctx, p, PlacementResult(m, np.eye(4)))
+    assert out.diagnostics["instances"][0]["similarity_scale"] > 1
+    assert np.quantile(out.mesh.vertices @ ctx.up, 0.98) <= 0.26 + 1e-12
+    assert out.diagnostics["rest_crossings"] == 0 < out.diagnostics["initial_crossings"]
+
+
+def test_collar_pinned_growth_can_clear_a_core_beyond_the_translation_limit(cylinder):
+    from rigfit.core.types import Target
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_rigid import fit_rigid
+
+    up = np.array([0.0, 0.0, 1.0])
+    core = cylinder(radius=0.44, height=2.1)
+    raw = cylinder(radius=0.4, height=1.4)
+    v = raw.vertices[:-2]
+    faces = raw.faces[(raw.faces < len(v)).all(1)]
+    field = Field((core,), Target(np.zeros(3), core.vertices, up))
+    cap = np.quantile(v @ up, 0.98)
+    y, _, report = fit_rigid(field, v, faces, v.mean(0), 0.005, 6, False, True, ceiling=(up, cap))
+
+    assert field.sample(v)[0].max() < 0 < field.sample(y)[0].min()
+    assert report["similarity_scale"] > 1
+    assert -np.dot(report["translation_m"], up) > 0.035
+    assert np.quantile(y @ up, 0.98) == pytest.approx(cap, abs=1e-9)
+
+
+def test_downward_travel_can_clear_a_rigid_core_without_lifting_the_tip(cylinder):
+    from rigfit.core.types import Target
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_rigid import fit_rigid
+
+    up = np.array([0.0, 0.0, 1.0])
+    core = cylinder(0.4595, 0.44, n=48)
+    raw = cylinder(0.4, 0.5, n=48)
+    v = raw.vertices[:-2].copy()
+    v[49:, 2] -= 0.02  # One tip protrudes above the ordinary rim.
+    shell = Mesh(v, raw.faces[(raw.faces < len(v)).all(1)])
+    field = Field((core,), Target(np.zeros(3), core.vertices, up))
+    cap = 0.245
+    y, _, report = fit_rigid(
+        field, v, shell.faces, v.mean(0), 0.001, 6, False, True, ceiling=(up, cap)
+    )
+    assert field.count(shell.with_vertices(y)) == 0 < report["initial_crossings"]
+    assert (y @ up).max() <= cap and np.mean((y - v) @ up) < 0
+    assert np.linalg.norm(report["translation_m"]) <= 0.06 * shell.extent + 1e-12
+
+
 def test_clearance_audit_finds_depth_between_clear_vertices(context, box):
     from rigfit.stages._contact_geometry import Field
 

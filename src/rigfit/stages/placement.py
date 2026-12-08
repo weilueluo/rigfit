@@ -12,7 +12,7 @@ from rigfit.core.topology import components, join_meshes, unit
 from rigfit.core.transforms import apply, mirror, so3_exp, transform_mesh
 from rigfit.core.types import Mesh, PlacementResult
 
-from ._placement_geometry import _aperture, _region, contact_level, support_level
+from ._placement_geometry import _aperture, _region, contact_level, seat_chain, support_level
 from ._placement_geometry import affine as _affine
 from ._placement_geometry import prior as _prior
 
@@ -377,7 +377,7 @@ def _depth(ctx, m, mat, view, radius):
     return mat, ambiguous, {"depth_shift_m": float(z * ctx.scale), "depth_minima": len(wells)}
 
 
-def _tube(ctx, part, fitted):
+def _tube(ctx, part, fitted, support=None):
     """Transport axial sections to a joint polyline using shortest-arc frame updates."""
     chain = ctx.target.chain
     if not part.bone_chain or not chain or part.preplaced:
@@ -423,9 +423,10 @@ def _tube(ctx, part, fitted):
         normal = unit(normal - next_axis * (normal @ next_axis))
         rotations.append(np.column_stack((normal, np.cross(next_axis, normal), next_axis)) @ base.T)
         old = next_axis
-    return fitted.with_vertices(
-        centers + np.einsum("nij,nj->ni", np.asarray(rotations)[seg], offsets)
-    )
+    xyz = centers + np.einsum("nij,nj->ni", np.asarray(rotations)[seg], offsets)
+    if support is not None:
+        xyz = seat_chain(ctx, fitted, xyz, centers, points, arc, s, seg, support)
+    return fitted.with_vertices(xyz)
 
 
 def _bilateral(ctx, fitted, preplaced):
@@ -481,10 +482,10 @@ def _bilateral(ctx, fitted, preplaced):
     return replace(fitted, vertices=xyz), np.asarray(pool)[groups]
 
 
-def _materialize(ctx, part, m, mat):
+def _materialize(ctx, part, m, mat, support=None):
     fitted = transform_mesh(replace(m, skin=None), mat)
     if part.mode in ("tube", "tube_ik", "chain"):
-        return _tube(ctx, part, fitted), (), None
+        return _tube(ctx, part, fitted, support), (), None
     if part.mode == "paired_rigid" and ctx.skeleton is not None:
         fitted, joints = _bilateral(ctx, fitted, part.preplaced)
         return fitted, (), joints
@@ -521,15 +522,21 @@ class P0:
                 diagnostics={"preplaced": True},
                 vertex_joints=joints,
             )
-        mat, pivot, lower = _prior(ctx, part, mesh)
+        prior_surfaces = tuple(Surface(m) for m in ctx.colliders[1:])
+        mat, pivot, lower, chain_support = _prior(
+            ctx, part, mesh, return_support=True, prior_surfaces=prior_surfaces
+        )
         details = {"minimum_scale": float(lower)}
         views = select_views(observations.views, self.view_count) if self.view_count else []
         prior = mat.copy()
 
+        def materialize(matrix):
+            return _materialize(ctx, part, mesh, matrix, chain_support)
+
         def finish(matrix, material, report, anatomical=None):
             if self.view_count == 4 and not np.array_equal(matrix, prior):
                 if anatomical is None:
-                    anatomical = _materialize(ctx, part, mesh, prior)
+                    anatomical = materialize(prior)
                 rise = np.quantile(material[0].vertices @ ctx.up, 0.92) - np.quantile(
                     anatomical[0].vertices @ ctx.up, 0.92
                 )
@@ -566,9 +573,9 @@ class P0:
             if observations.diagnostics.get(v.name, {}).get("evidence") == "positive support"
         ]
         if support and len(support) == len(views):
-            material = _materialize(ctx, part, mesh, prior)
+            material = materialize(prior)
             mat, decision = _concept_pose(ctx, part, material, prior, pivot, views, lower)
-            candidate = material if "fallback" in decision else _materialize(ctx, part, mesh, mat)
+            candidate = material if "fallback" in decision else materialize(mat)
             return finish(mat, candidate, {**details, **decision}, anatomical=material)
         if support:
             partial_names = {v.name for v in support}
@@ -590,7 +597,15 @@ class P0:
             scale = np.cbrt(np.linalg.det(mat[:3, :3]))
             _, center, spans = _region(ctx, part)
             floor = _aperture(
-                ctx, part, Surface(mesh), Surface(ctx.body), pivot, mat[:3, :3] / scale, center
+                ctx,
+                part,
+                Surface(mesh),
+                Surface(ctx.body),
+                pivot,
+                mat[:3, :3] / scale,
+                center,
+                prior_surfaces,
+                spans.max(),
             )
             details["minimum_scale"] = float(floor)
             if bounded and floor > _VISUAL_SCALE[1] * np.cbrt(np.linalg.det(prior[:3, :3])):
@@ -608,14 +623,14 @@ class P0:
                 details["fallback"] = "registered center outside anatomical region"
             if "fallback" in details:
                 mat = prior
-        out, instances, joints = _materialize(ctx, part, mesh, mat)
+        out, instances, joints = materialize(mat)
         if views and "fallback" not in details:
             final = score(mesh.with_vertices(out.vertices[: len(mesh.vertices)]), np.eye(4))
             details["silhouette_loss"] = final
             if final > 0.4:
                 details["fallback"] = "seating conflicts with observed silhouette"
                 mat = prior
-                out, instances, joints = _materialize(ctx, part, mesh, mat)
+                out, instances, joints = materialize(mat)
         if "fallback" in details:
             details["minimum_scale"] = float(lower)
         return finish(mat, (out, instances, joints), details)

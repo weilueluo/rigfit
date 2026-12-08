@@ -132,7 +132,19 @@ def _system(field, mesh, pivot, obstacles, gap, extent):
     return evaluate, dict(material_samples=len(points), reciprocal_samples=len(reciprocal))
 
 
-def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagittal, ground=None):
+def fit_instances(
+    field,
+    meshes,
+    pivots,
+    gap,
+    iterations,
+    fixed,
+    enclosed,
+    sagittal,
+    ground=None,
+    ceiling=None,
+    rim_rows=None,
+):
     """Solve one similarity, or its reflected copies, in a shared tangent space."""
     extent = max(min(m.extent for m in meshes), np.finfo(float).tiny)
     limit = min(0.035 * extent, 0.035)
@@ -159,16 +171,45 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
     obstacles = [_Simplices(s, e) for s, e in zip(field.surfaces, field.edges)]
     systems = [_system(field, m, c, obstacles, gap, extent) for m, c in zip(meshes, pivots)]
     attachment = np.array([0.25] * 6 + [0.5])
+    if ceiling is not None:
+        vertical, cap = ceiling
+        rims = [
+            ((m.vertices if rim_rows is None else m.vertices[rim_rows[i]]) - c, c @ vertical)
+            for i, (m, c) in enumerate(zip(meshes, pivots))
+        ]
 
-    def pose(p, bound=limit):
-        p = projection @ p
-        t = _ball(p[:3] * extent, bound)
+    def bounded_translation(t, bound):
+        t = _ball(t, bound)
         if enclosed and axis.any():
             axial = (t @ axis) * axis
             t = axial + _ball(t - axial, transverse)
-        return np.r_[
-            t / extent, _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(1.15))
-        ]
+        return t
+
+    def pose(p, bound=limit):
+        p = projection @ p
+        t = bounded_translation(p[:3] * extent, bound)
+        angle, log_s = _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(1.15))
+        if ceiling is not None:
+            # A single downward translation preserves both proper similarity and reflection.
+            scale = np.exp(log_s)
+            tops = []
+            for (arm, base), mirror in zip(rims, mirrors):
+                local_up = so3_exp(mirror[3:6, 3:6] @ angle).T @ vertical
+                tops.append(base + scale * np.quantile(arm @ local_up, 0.98))
+            excess = max(tops) + t @ vertical - cap
+            if excess > 0:
+                # Scaling about the pivot can require extra axial travel to pin the rim.
+                vertical_slack = max(0.0, scale - 1.0) * extent + bound
+                if fixed or excess > vertical_slack + 1e-12 * extent:
+                    return None
+                t = t - excess * vertical
+                if (
+                    enclosed
+                    and axis.any()
+                    and np.linalg.norm(t - (t @ axis) * axis) > transverse + 1e-12 * extent
+                ):
+                    return None
+        return np.r_[t / extent, angle, log_s]
 
     def evaluate(params):
         h = np.diag(attachment)
@@ -193,7 +234,10 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
         for fraction in (1, 0.5, 0.25, 0.125):
             trial = params + fraction * update
             trial[3:6] = so3_log(so3_exp(fraction * update[3:6]) @ so3_exp(params[3:6]))
-            candidate = evaluate(pose(trial))
+            feasible = pose(trial)
+            if feasible is None:
+                continue
+            candidate = evaluate(feasible)
             if candidate[0] < energy - 1e-14:
                 state = candidate
                 break
@@ -223,6 +267,10 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
 
         def consider(trial, extended=False):
             nonlocal best, best_p, best_state
+            if trial is None:
+                return
+            if ceiling is not None:
+                extended |= np.linalg.norm(trial[:3]) * extent > limit + 1e-12 * extent
             count = audit(trial)
             if (
                 (count > initial).any()
@@ -240,7 +288,7 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
                 best, best_p, best_state = key, trial, value
 
         for alpha in (1, 0.75, 0.5, 0.25):
-            consider(alpha * p)
+            consider(pose(alpha * p) if ceiling is not None else alpha * p)
         if initial.any():
             normals = []
             for m, mirror in zip(meshes, mirrors):
@@ -265,6 +313,26 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
                     origin = best_p
                     for sign in (-1, 1):
                         consider(pose(origin + sign * d))
+            if ceiling is not None and not fixed and best[0]:
+                # If the tip straddles the cap, trade remaining axial travel for
+                # radial clearance without raising *any* vertex past the cap.
+                t = best_p[:3] * extent
+                tips = np.array(
+                    [
+                        (arm @ (so3_exp(mirror[3:6, 3:6] @ best_p[3:6]).T @ vertical)).max()
+                        for (arm, _), mirror in zip(rims, mirrors)
+                    ]
+                )
+                bases = np.array([base for _, base in rims])
+                if (tips > 0).all() and (
+                    bases + t @ vertical + np.exp(best_p[6]) * tips > cap
+                ).any():
+                    horizontal = t - (t @ vertical) * vertical
+                    drop = np.sqrt(max(0, expanded**2 - horizontal @ horizontal))
+                    t = bounded_translation(horizontal - drop * vertical, expanded)
+                    scale = min((cap - bases - t @ vertical) / tips)
+                    if scale >= 0.95:
+                        consider(pose(np.r_[t / extent, best_p[3:6], np.log(scale)], expanded))
         p, state = best_p, best_state
     if ground is not None and np.any(p):
         # Preserve the measured distal support after rotation and scaling. A
@@ -286,7 +354,8 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
             if np.ptp(delta) > extent * 1e-8:
                 continue
             trial[:3] += (delta.mean() / extent) * up
-            if not np.allclose(pose(trial), trial, atol=1e-12, rtol=0):
+            feasible = pose(trial)
+            if feasible is None or not np.allclose(feasible, trial, atol=1e-12, rtol=0):
                 continue
             count = audit(trial)
             if (count > initial).any() or count.sum() > key[0]:
@@ -313,8 +382,29 @@ def fit_instances(field, meshes, pivots, gap, iterations, fixed, enclosed, sagit
 
 
 def fit_rigid(
-    field, rest, faces, pivot, gap, iterations, fixed, enclosed, sagittal=None, ground=None
+    field,
+    rest,
+    faces,
+    pivot,
+    gap,
+    iterations,
+    fixed,
+    enclosed,
+    sagittal=None,
+    ground=None,
+    ceiling=None,
+    rim_rows=None,
 ):
     return fit_instances(
-        field, [Mesh(rest, faces)], [pivot], gap, iterations, fixed, enclosed, sagittal, ground
+        field,
+        [Mesh(rest, faces)],
+        [pivot],
+        gap,
+        iterations,
+        fixed,
+        enclosed,
+        sagittal,
+        ground,
+        ceiling,
+        None if rim_rows is None else [rim_rows],
     )[0]

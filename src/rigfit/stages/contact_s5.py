@@ -24,14 +24,23 @@ from ._contact_geometry import (
     wall_pairs,
 )
 from ._contact_proxy import proxy
-from ._contact_rigid import fit_instances, fit_rigid
+from ._contact_rigid import fit_instances
 from ._contact_support import _strain_limit, press_witnesses, warm_start
+from ._placement_geometry import upper_axial_cap
 from ._symmetry import Sagittal
 from .contact import S2, _rotations
 
 __all__ = ["S5"]
 
 _RIGID = {"rigid", "paired_rigid", "single_boot", "hinge", "socket", "cap"}
+
+
+def _enclosed(part, placement):
+    return (
+        part.mode == "single_boot"
+        or part.enclose is True
+        or placement.diagnostics.get("minimum_scale", 0) > 0
+    )
 
 
 def _limited(v, radius):
@@ -407,6 +416,10 @@ class S5:
                 delta = shift.mean(0)
                 if plane.centered(source):
                     delta -= (delta @ plane.side) * plane.side
+                cap = upper_axial_cap(ctx) if _enclosed(part, placement) else None
+                if cap is not None:
+                    clearance = max(0, cap - np.quantile(rest[w.inverse] @ ctx.up, 0.98))
+                    delta -= max(0, delta @ ctx.up - clearance) * ctx.up
                 y = rest + _limited(delta, min(0.035 * source.extent, 0.035))
         else:
             y = _damp_inversions(rest, y, rest, w.faces)
@@ -430,7 +443,7 @@ class S5:
             },
         )
 
-    def _separate_peer(self, ctx, part, field, geom, sagittal, enclosed, gap):
+    def _separate_peer(self, ctx, part, field, geom, sagittal, enclosed, gap, cap, rows):
         if getattr(self, "_body", None) is not ctx.body:
             self._body, self._peers = ctx.body, []
         key = (part.mode, enclosed)
@@ -456,6 +469,8 @@ class S5:
             size = report["similarity_scale"]
             v = geom.vertices
             out = v + (v - v.mean(0)) @ (size * so3_exp(angle) - np.eye(3)).T + t
+            if cap is not None and np.quantile(out[rows] @ ctx.up, 0.98) > cap:
+                continue
             initial = field.count(geom)
             if field.count(Mesh(out, geom.faces)) <= initial:
                 return (
@@ -526,38 +541,51 @@ class S5:
             sagittal = Sagittal(ctx)
             info["instances"] = [None] * len(meshes)
             steps = 0
-            enclosed = (
-                part.mode == "single_boot"
-                or part.enclose is True
-                or placement.diagnostics.get("minimum_scale", 0) > 0
-            )
+            enclosed = _enclosed(part, placement)
             grounded = part.mode == "single_boot" and not part.preplaced
+            cap = upper_axial_cap(ctx) if enclosed else None
+            ceiling = None if cap is None else (ctx.up, cap)
             separate = len(meshes) == 1 and part.mode not in ("socket", "hinge")
             for group in sagittal.groups(meshes):
                 i = group[0]
-                ground = None
-                if grounded:
-                    # Measure the same material quantile as P0, including UV-split vertices.
+                rows = None
+                if grounded or ceiling is not None:
+                    # Measure the same material quantiles as P0, including UV-split vertices.
                     rows = [
                         np.searchsorted(ids, w.inverse[np.isin(w.inverse, ids)])
                         for ids in (subsets[j] for j in group)
                     ]
-                    ground = (ctx.up, rows)
-                args = (gap, n_iter, part.mode in ("hinge", "socket"), enclosed, sagittal, ground)
-                if len(group) == 1:
-                    peer = (
-                        self._separate_peer(ctx, part, field, meshes[i], sagittal, enclosed, gap)
-                        if separate
-                        else None
+                ground = (ctx.up, rows) if grounded else None
+                peer = None
+                if separate:
+                    peer = self._separate_peer(
+                        ctx,
+                        part,
+                        field,
+                        meshes[i],
+                        sagittal,
+                        enclosed,
+                        gap,
+                        cap,
+                        None if rows is None else rows[0],
                     )
-                    solved = [
-                        peer
-                        or fit_rigid(field, meshes[i].vertices, meshes[i].faces, pivots[i], *args)
-                    ]
-                else:
-                    solved = fit_instances(
-                        field, [meshes[j] for j in group], [pivots[j] for j in group], *args
+                solved = (
+                    [peer]
+                    if peer
+                    else fit_instances(
+                        field,
+                        [meshes[j] for j in group],
+                        [pivots[j] for j in group],
+                        gap,
+                        n_iter,
+                        part.mode in ("hinge", "socket"),
+                        enclosed,
+                        sagittal,
+                        ground,
+                        ceiling,
+                        rows,
                     )
+                )
                 for j, (v, used, report) in zip(group, solved):
                     x[subsets[j]] = v
                     steps = max(steps, used)

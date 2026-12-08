@@ -207,14 +207,36 @@ def warm_start(field, rest, faces, gap):
     Propagate local exit depths along the material graph before scoring the
     resulting pose for clearance, displacement and relative material strain.
     """
+    gap = np.broadcast_to(gap, (len(rest),))
     sd, normals = field.ordered_sample(rest)
     need = np.maximum(0, gap - sd)
-    ids = np.flatnonzero(need > 0)
-    if not len(ids):
+    if not need.any():
         return rest.copy()
     e = edges(faces)
-    length = np.linalg.norm(rest[e[:, 0]] - rest[e[:, 1]], axis=1)
+    adjacency = sparse.csr_matrix((np.ones(len(e), bool), e.T), shape=(len(rest),) * 2)
+    count, labels = connected_components(adjacency, directed=False)
+    if count == 1:
+        return _warm_component(field, rest, faces, gap, need, normals, e)
+    result = rest.copy()
+    face_labels = labels[faces[:, 0]]
+    for label in np.unique(labels[need > 0]):
+        vertices = np.flatnonzero(labels == label)
+        f = np.searchsorted(vertices, faces[face_labels == label])
+        result[vertices] = _warm_component(
+            field, rest[vertices], f, gap[vertices], need[vertices], normals[vertices], edges(f)
+        )
+    return result
+
+
+def _warm_component(field, rest, faces, gap, need, normals, e):
+    ids = np.flatnonzero(need > 0)
     reach = min(2 * need.max(), 0.08 * field.surfaces[0].scale)
+    if not len(e):
+        step = field.support(rest, normals * need[:, None], gap.min())
+        trial = rest + unit(step) * np.minimum(np.linalg.norm(step, axis=1), reach)[:, None]
+        improves = np.maximum(0, gap - field.ordered_sample(trial)[0]) < need
+        return np.where(improves[:, None], trial, rest)
+    length = np.linalg.norm(rest[e[:, 0]] - rest[e[:, 1]], axis=1)
     rel = rest - field.center
     radial = unit(rel - (rel @ field.axis)[:, None] * field.axis)
     preferred = unit(np.average(normals[ids], weights=need[ids], axis=0))
