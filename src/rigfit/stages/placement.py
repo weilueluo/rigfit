@@ -6,121 +6,24 @@ from itertools import combinations
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy.optimize import minimize_scalar
-from scipy.spatial import cKDTree
 
 from rigfit.core.bvh import Surface
-from rigfit.core.topology import join_meshes, unit
+from rigfit.core.topology import components, join_meshes, unit
 from rigfit.core.transforms import apply, mirror, so3_exp, transform_mesh
 from rigfit.core.types import PlacementResult
 
+from ._placement_geometry import _aperture, _region
+from ._placement_geometry import affine as _affine
+from ._placement_geometry import prior as _prior
+
 __all__ = ["P0", "P1", "P2", "P3", "select_views"]
-
-
-def _horizontal(v, up):
-    return unit(v - up * (v @ up))
-
-
-def _yaw(src, dst, up):
-    a, b = _horizontal(src, up), _horizontal(dst, up)
-    if not a.any() or not b.any():
-        return np.eye(3)
-    return so3_exp(up * np.arctan2(np.cross(a, b) @ up, a @ b))
-
-
-def _symmetry_forward(v, up, forward):
-    side = unit(np.cross(forward, up))
-    coords = np.column_stack((v @ side, v @ forward))
-    dirs = np.linalg.eigh(np.cov(coords.T))[1].T
-    tree = cKDTree(v)
-    sample = v[np.linspace(0, len(v) - 1, min(len(v), 800), dtype=int)]
-    candidates = []
-    for pair in (*dirs, (1, 0), (0, 1)):
-        n = pair[0] * side + pair[1] * forward
-        plane = np.mean(np.quantile(v @ n, [0.01, 0.99]))
-        reflected = sample - 2 * ((sample @ n) - plane)[:, None] * n
-        depth = unit(np.cross(up, n))
-        error = float(np.quantile(tree.query(reflected)[0], 0.75))
-        candidates.append((error, -abs(depth @ forward), depth))
-    tol = max(np.ptp(v, axis=0)) * 1e-8
-    best = min(r[0] for r in candidates)
-    depth = min((r for r in candidates if r[0] <= best + tol), key=lambda r: r[1])[2]
-    z = v @ up
-    low, high = v[z <= np.quantile(z, 0.25)], v[z >= np.quantile(z, 0.75)]
-    skew = low.mean(0) @ depth - high.mean(0) @ depth
-    polarity = skew if abs(skew) > 0.02 * np.ptp(v @ depth) else depth @ forward
-    return depth if polarity >= 0 else -depth
-
-
-def _affine(rotation, scale, center, pivot):
-    a = np.eye(4)
-    a[:3, :3] = scale * rotation
-    a[:3, 3] = center - a[:3, :3] @ pivot
-    return a
-
-
-def _encloses(part):
-    return (
-        part.enclose
-        if part.enclose is not None
-        else (
-            part.mode in {"wrap", "tight", "tube", "tube_ik", "single_boot", "paired_rigid", "cap"}
-            or bool(part.wall_pairs)
-            and part.mode == "rigid"
-        )
-    )
-
-
-def _aperture(ctx, part, m, rotation):
-    if not _encloses(part):
-        return 0.0
-    t = ctx.target
-    axis = unit(t.axis) if t.joint is not None and t.axis.any() else ctx.up
-    u = unit(np.cross(axis, np.eye(3)[np.abs(axis).argmin()]))
-    radial = np.column_stack((u, np.cross(axis, u)))
-    inner = m.vertices[np.asarray(part.wall_pairs, int)[:, 1]] if part.wall_pairs else m.vertices
-    opening = np.ptp(inner @ rotation.T @ radial, axis=0)
-    diameter = np.ptp(t.points @ radial, axis=0)
-    valid = opening > m.extent * 1e-10
-    if not valid.any():
-        return 1.0
-    return max((diameter[valid] + 2 * ctx.config.gap_ratio * ctx.scale) / opening[valid])
-
-
-def _prior(ctx, part, m):
-    v, target, up = m.vertices, ctx.target, ctx.up
-    source = (
-        unit(part.source_forward)
-        if part.source_forward is not None
-        else _symmetry_forward(v, up, ctx.forward)
-    )
-    wanted = _horizontal(target.axis, up)
-    if not wanted.any():
-        wanted = ctx.forward
-    r = _yaw(source, wanted, up)
-    pivot = (v.min(0) + v.max(0)) / 2
-    center = target.center.copy()
-    scale = 1.0
-    if _encloses(part):
-        scale = _aperture(ctx, part, m, r)
-        if target.joint is None and part.anchor is None:
-            center = (target.points.max(0) + target.points.min(0)) / 2
-    elif part.anchor is None:
-        # A seat rests on the outer support plane, not at an internal joint centre.
-        height = np.max(target.points @ up) + ctx.config.gap_ratio * ctx.scale
-        for collider in ctx.colliders[1:]:
-            if collider.name in part.over:
-                origin = center + (np.max(collider.vertices @ up) - center @ up + ctx.scale) * up
-                distance = Surface(collider).rays(origin, -up)[0]
-                height = max(height, origin @ up - distance + ctx.config.gap_ratio * ctx.scale)
-        center += up * (height - center @ up - np.min((v - pivot) @ r.T @ up))
-    return _affine(r, scale, center, pivot), pivot, (scale if _encloses(part) else 0.0)
 
 
 def select_views(views, count):
     views = sorted(
         views, key=lambda v: ({"front": 0, "left": 1, "back": 2, "right": 3}.get(v.name, 4), v.name)
     )
-    if len(views) < count or count == 1:
+    if len(views) < 2 or count == 1:
         return views[:count]
     first, other = min(
         combinations(range(len(views)), 2),
@@ -184,18 +87,17 @@ class _Visible:
 def _scores(ctx, views):
     observed = [_Visible(ctx, v) if v.visible_only else None for v in views]
 
-    def score(mesh, matrix, surface=None):
+    def score(mesh, matrix, surface=None, *, individual=False):
         if surface is None and any(observed):
             surface = Surface(mesh)
         xyz = apply(matrix, mesh.vertices)
-        return float(
-            np.mean(
-                [
-                    (o.score(surface, matrix) if o else _raster(xyz, mesh.faces, v))
-                    for o, v in zip(observed, views)
-                ]
-            )
+        losses = np.array(
+            [
+                (o.score(surface, matrix) if o else _raster(xyz, mesh.faces, v))
+                for o, v in zip(observed, views)
+            ]
         )
+        return losses if individual else float(losses.mean())
 
     return score
 
@@ -253,7 +155,7 @@ def _register(ctx, m, prior, pivot, views, lower, score):
     return mat, float(loss)
 
 
-def _depth(ctx, m, mat, view):
+def _depth(ctx, m, mat, view, radius):
     ray = view.direction
     body = Surface(ctx.body)
     x = apply(
@@ -277,7 +179,7 @@ def _depth(ctx, m, mat, view):
         occulted = np.mean(limit + ctx.config.gap_ratio < z) if len(limit) else 0.0
         return support + 1.5 * np.maximum(-sd, 0).mean() + 0.25 * occulted + 0.005 * abs(z)
 
-    grid = np.linspace(-1.0, 1.0, 41)
+    grid = np.linspace(-radius / ctx.scale, radius / ctx.scale, 41)
     scores = np.array([cost(z) for z in grid])
     peaks = np.flatnonzero(
         (scores <= np.r_[np.inf, scores[:-1]]) & (scores <= np.r_[scores[1:], np.inf])
@@ -348,25 +250,59 @@ def _tube(ctx, part, fitted):
     )
 
 
+def _bilateral(ctx, fitted, preplaced):
+    pool = ctx.target.chain or (ctx.target.joint, ctx.target.mirror_joint)
+    if len(pool) != 2 or None in pool:
+        return fitted, None
+    sk = ctx.skeleton
+    heads = (ctx.palette @ np.linalg.inv(sk.inverse_bind_matrices))[:, :3, 3]
+    sites = []
+    for j in pool:
+        children = np.flatnonzero(sk.parents == j)
+        site = (heads[j] + heads[children].mean(0)) / 2 if len(children) else heads[j]
+        if ctx.body.skin is not None:
+            w = (ctx.body.skin.values * (ctx.body.skin.joints == j)).sum(1)
+            if (w > 0.25).any():
+                site = np.median(ctx.body.vertices[w > 0.25], axis=0)
+        sites.append(site)
+    direction = unit(sites[1] - sites[0])
+    comp = components(fitted, tolerance=fitted.extent * 1e-6)
+    centers = np.column_stack([np.bincount(comp, a) / np.bincount(comp) for a in fitted.vertices.T])
+    if len(centers) < 2 or not direction.any():
+        return fitted, None
+    projection = centers @ direction
+    groups = (projection > (projection.max() + projection.min()) / 2)[comp].astype(int)
+    xyz = fitted.vertices.copy()
+    if not preplaced:
+        # Preserve the shape and index order of multi-primitive instances.
+        for i, site in enumerate(sites):
+            ids = groups == i
+            xyz[ids] += (site - np.median(xyz[ids], axis=0)) @ direction * direction
+    return replace(fitted, vertices=xyz), np.asarray(pool)[groups]
+
+
 def _materialize(ctx, part, m, mat):
     fitted = transform_mesh(replace(m, skin=None), mat)
     if part.mode in ("tube", "tube_ik", "chain"):
-        return _tube(ctx, part, fitted), ()
+        return _tube(ctx, part, fitted), (), None
+    if part.mode == "paired_rigid" and ctx.skeleton is not None:
+        fitted, joints = _bilateral(ctx, fitted, part.preplaced)
+        return fitted, (), joints
     if part.mode != "single_boot":
-        return fitted, ()
+        return fitted, (), None
     sk, t = ctx.skeleton, ctx.target
     g = ctx.palette @ np.linalg.inv(sk.inverse_bind_matrices)
     a, b = g[[t.joint, t.mirror_joint], :3, 3]
     reflection = mirror((a + b) / 2, unit(np.cross(ctx.forward, ctx.up)))
-    other_children = np.flatnonzero(sk.parents == t.mirror_joint)
-    if len(other_children):
-        axis = g[other_children, :3, 3].mean(0) - b
-        reflection[:3, :3] = _yaw(reflection[:3, :3] @ t.axis, axis, ctx.up) @ reflection[:3, :3]
     reflection[:3, 3] = b - reflection[:3, :3] @ a
     count = len(m.vertices)
-    return join_meshes((fitted, transform_mesh(fitted, reflection)), part.name), (
-        (0, count, t.joint),
-        (count, 2 * count, t.mirror_joint),
+    return (
+        join_meshes((fitted, transform_mesh(fitted, reflection)), part.name),
+        (
+            (0, count, t.joint),
+            (count, 2 * count, t.mirror_joint),
+        ),
+        None,
     )
 
 
@@ -377,56 +313,75 @@ class P0:
         if not len(mesh.faces) or not mesh.extent:
             raise ValueError("placement requires a nonzero triangle mesh")
         if part.preplaced:
-            out, instances = _materialize(ctx, part, mesh, np.eye(4))
+            out, instances, joints = _materialize(ctx, part, mesh, np.eye(4))
             return PlacementResult(
-                out, np.eye(4), instances=instances, diagnostics={"preplaced": True}
+                out,
+                np.eye(4),
+                instances=instances,
+                diagnostics={"preplaced": True},
+                vertex_joints=joints,
             )
         mat, pivot, lower = _prior(ctx, part, mesh)
         details = {"minimum_scale": float(lower)}
+        views = select_views(observations.views, self.view_count) if self.view_count else []
+        prior = mat.copy()
+        if len(views) > 1 and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15)):
+            views = views[:1]
         if self.view_count:
-            views = select_views(observations.views, self.view_count)
             details.update(views=[v.name for v in views], gates=dict(observations.diagnostics))
-            if len(views) < self.view_count or (
-                len(views) > 1
-                and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15))
-            ):
+            if not views and not part.views:
                 return PlacementResult(
                     None,
                     None,
                     "needs_hint",
-                    diagnostics={**details, "reason": "insufficient independent calibrated views"},
+                    diagnostics={**details, "reason": "no observations supplied"},
                 )
+            if not views:
+                details["fallback"] = "no accepted observation; geometric prior"
+        if views:
             score = _scores(ctx, views)
             mat, loss = _register(ctx, mesh, mat, pivot, views, lower, score)
+            losses = score(mesh, mat, individual=True)
+            consistent = [view for view, err in zip(views, losses) if err <= 0.4]
+            if 0 < len(consistent) < len(views):
+                details["rejected_registration_views"] = [
+                    v.name for v, err in zip(views, losses) if err > 0.4
+                ]
+                views, score = consistent, _scores(ctx, consistent)
+                details["views"] = [v.name for v in views]
+                mat, loss = _register(ctx, mesh, prior, pivot, views, lower, score)
             scale = np.cbrt(np.linalg.det(mat[:3, :3]))
-            floor = _aperture(ctx, part, mesh, mat[:3, :3] / scale)
+            _, center, spans = _region(ctx, part)
+            floor = _aperture(
+                ctx, part, Surface(mesh), Surface(ctx.body), pivot, mat[:3, :3] / scale, center
+            )
             details["minimum_scale"] = float(floor)
             if scale < floor:
                 mat = _affine(mat[:3, :3] / scale, floor, apply(mat, pivot), pivot)
             details["silhouette_loss"] = loss
-            if self.view_count == 1:
-                mat, ambiguous, depth = _depth(ctx, mesh, mat, views[0])
+            radius = max(0.5 * spans.max(), np.linalg.norm(apply(prior, pivot) - center))
+            if len(views) == 1:
+                mat, ambiguous, depth = _depth(ctx, mesh, mat, views[0], radius)
                 details.update(depth)
                 if ambiguous:
-                    return PlacementResult(
-                        None,
-                        None,
-                        "needs_hint",
-                        diagnostics={**details, "reason": "ambiguous depth"},
-                    )
-        out, instances = _materialize(ctx, part, mesh, mat)
-        if self.view_count:
-            v = out.vertices[: len(mesh.vertices)]
-            final = score(mesh.with_vertices(v), np.eye(4))
+                    details["fallback"] = "ambiguous depth; geometric prior"
+            if np.linalg.norm(apply(mat, pivot) - apply(prior, pivot)) > radius:
+                details["fallback"] = "registered center outside anatomical region"
+            if "fallback" in details:
+                mat = prior
+        out, instances, joints = _materialize(ctx, part, mesh, mat)
+        if views and "fallback" not in details:
+            final = score(mesh.with_vertices(out.vertices[: len(mesh.vertices)]), np.eye(4))
             details["silhouette_loss"] = final
-            if final > 0.40:
-                return PlacementResult(
-                    None,
-                    None,
-                    "needs_hint",
-                    diagnostics={**details, "reason": "seating conflicts with observed silhouette"},
-                )
-        return PlacementResult(out, mat, instances=instances, diagnostics=details)
+            if final > 0.4:
+                details["fallback"] = "seating conflicts with observed silhouette"
+                mat = prior
+                out, instances, joints = _materialize(ctx, part, mesh, mat)
+        if "fallback" in details:
+            details["minimum_scale"] = float(lower)
+        return PlacementResult(
+            out, mat, instances=instances, diagnostics=details, vertex_joints=joints
+        )
 
 
 class P1(P0):

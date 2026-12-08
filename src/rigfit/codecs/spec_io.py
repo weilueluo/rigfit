@@ -89,16 +89,19 @@ def load_spec(path) -> AssemblySpec:
     for spec in doc.pop("parts"):
         views = []
         for v in spec.pop("views", []):
-            for k in ("mask", "foreground", "image"):
+            for k in ("mask", "foreground", "image", "base_foreground"):
                 if k in v:
                     with Image.open(path.parent / v[k]) as im:
                         if k == "image":
-                            v[k] = np.asarray(im.convert("RGB"))
+                            v[k] = np.asarray(im.convert("RGBA" if "A" in im.getbands() else "RGB"))
                         elif "A" in im.getbands():
                             v[k] = np.asarray(im.getchannel("A")) >= 128
                         else:
                             v[k] = np.asarray(im.convert("L")) >= 128
             views.append(View(**v))
+        if "exemplar" in spec:
+            with Image.open(path.parent / spec["exemplar"]) as im:
+                spec["exemplar"] = np.asarray(im.convert("RGBA" if "A" in im.getbands() else "RGB"))
         parts.append(
             PartSpec(**{**spec, "mesh": path.parent / spec["mesh"], "views": tuple(views)})
         )

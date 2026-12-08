@@ -290,33 +290,40 @@ class View:
     """Orthographic world-to-pixel rows (x, y). The ray points towards the scene."""
 
     name: str
-    projection: NDArray
+    projection: NDArray | None = None
     mask: NDArray | None = None
     foreground: NDArray | None = None
     image: NDArray | None = None
     direction: NDArray | None = None
     visible_only: bool = False
+    base_foreground: NDArray | None = None
 
     def __post_init__(self):
-        p = _array(self.projection, float)
-        if p.shape != (2, 4) or np.linalg.matrix_rank(p[:, :3]) != 2:
-            raise ValueError("view requires two independent affine projection rows")
-        ray = np.cross(*p[:, :3]) if self.direction is None else _array(self.direction, float)
-        length = np.linalg.norm(ray)
-        if (
-            ray.shape != (3,)
-            or not length
-            or not np.allclose(p[:, :3] @ (ray / length), 0, atol=np.linalg.norm(p[:, :3]) * 1e-8)
-        ):
-            raise ValueError("view direction must lie in the projection null space")
-        object.__setattr__(self, "projection", p)
-        object.__setattr__(self, "direction", _array(ray / length))
-        for key in ("mask", "foreground", "image"):
+        if self.projection is None:
+            if self.name not in ("front", "back", "left", "right") or self.direction is not None:
+                raise ValueError("uncalibrated views require a cardinal name and no direction")
+        else:
+            p = _array(self.projection, float)
+            if p.shape != (2, 4) or np.linalg.matrix_rank(p[:, :3]) != 2:
+                raise ValueError("view requires two independent affine projection rows")
+            ray = np.cross(*p[:, :3]) if self.direction is None else _array(self.direction, float)
+            length = np.linalg.norm(ray)
+            if (
+                ray.shape != (3,)
+                or not length
+                or not np.allclose(
+                    p[:, :3] @ (ray / length), 0, atol=np.linalg.norm(p[:, :3]) * 1e-8
+                )
+            ):
+                raise ValueError("view direction must lie in the projection null space")
+            object.__setattr__(self, "projection", p)
+            object.__setattr__(self, "direction", _array(ray / length))
+        for key in ("mask", "foreground", "image", "base_foreground"):
             value = getattr(self, key)
             if value is not None:
                 object.__setattr__(self, key, _array(value, None if key == "image" else bool))
         sizes = set()
-        for m in (self.mask, self.foreground):
+        for m in (self.mask, self.foreground, self.base_foreground):
             if m is not None:
                 if m.ndim != 2 or not all(m.shape):
                     raise ValueError("mask and foreground must be nonempty pixel planes")
@@ -345,12 +352,24 @@ class PartSpec:
     enclose: bool | None = None
     wall_pairs: tuple[tuple[int, int], ...] = ()
     views: tuple[View, ...] = ()
+    exemplar: NDArray | None = None
+    layer: int = 0
+    bones: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not self.name or self.name == "base":
             raise ValueError("part needs a name other than 'base'")
-        for key in ("bone_chain", "over", "wall_pairs", "views"):
+        for key in ("bone_chain", "over", "wall_pairs", "views", "bones"):
             object.__setattr__(self, key, tuple(getattr(self, key)))
+        if self.bones and self.bone_chain:
+            raise ValueError("specify region bones or a directed bone_chain, not both")
+        if not isinstance(self.layer, int) or self.layer < 0:
+            raise ValueError("layer must be a nonnegative integer")
+        if self.exemplar is not None:
+            image = _array(self.exemplar)
+            if image.ndim != 3 or image.shape[-1] not in (3, 4) or not all(image.shape):
+                raise ValueError("exemplar must be a nonempty RGB or RGBA image")
+            object.__setattr__(self, "exemplar", image)
         if len(self.views) > 4 or len({v.name for v in self.views}) != len(self.views):
             raise ValueError("expected at most four distinctly named views")
         if self.wall_pairs:
@@ -461,6 +480,7 @@ class PlacementResult:
     status: str = "placed"
     instances: tuple[tuple[int, int, int], ...] = ()
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    vertex_joints: NDArray | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)

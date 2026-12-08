@@ -63,6 +63,7 @@ C2_posesweep_rays = "rigfit.stages.culling:C2"
 [project.entry-points."rigfit.vision_providers"]
 null = "rigfit.stages.vision:NullVision"
 masks = "rigfit.stages.vision:PrecomputedMaskVision"
+concept = "rigfit.stages.vision:ConceptColorVision"
 onnx = "rigfit.stages.vision:LocalModelVision"
 
 [project.entry-points."rigfit.codecs"]

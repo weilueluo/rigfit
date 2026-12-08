@@ -5,26 +5,51 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy.ndimage import distance_transform_edt
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
 from scipy.special import expit
 
+from rigfit.core.topology import unit
 from rigfit.core.types import VisionResult
 from rigfit.ports.registry import PluginUnavailable
 
 __all__ = [
     "BiRefNetMatting",
+    "ConceptColorVision",
     "GroundingDinoBoxes",
     "LocalModelVision",
     "NullVision",
     "PrecomputedMaskVision",
     "Sam3Masks",
+    "calibrate_cardinal",
     "gate",
     "project_roi",
 ]
 
 
+def calibrate_cardinal(context, view, foreground):
+    """Fit one isotropic pixels/metre scale and image translation, never a camera yaw."""
+    up, fwd = context.up, context.forward
+    side = unit(np.cross(fwd, up))
+    ray = {"front": -fwd, "back": fwd, "left": -side, "right": side}[view.name]
+    rows = np.stack((unit(np.cross(ray, up)), -up))
+    pixel = np.column_stack(np.where(foreground))[:, ::-1]
+    if not len(pixel) or np.any(np.ptp(pixel, axis=0) == 0):
+        raise ValueError("empty or degenerate calibration silhouette")
+    world = context.body.vertices @ rows.T
+    extent = np.ptp(world, axis=0)
+    if not extent.any():
+        raise ValueError("base silhouette has no projected extent")
+    scale = extent @ np.ptp(pixel, axis=0) / (extent @ extent)
+    offset = (pixel.max(0) + pixel.min(0) - scale * (world.max(0) + world.min(0))) / 2
+    return replace(view, projection=np.column_stack((scale * rows, offset)), direction=ray)
+
+
 def project_roi(context, projection, shape):
-    p = np.vstack((context.target.points, context.target.center))
+    points = context.target.points
+    if len(points) > 64:
+        lo, hi = np.quantile(points, [0.01, 0.99], axis=0)
+        points = points[((points >= lo) & (points <= hi)).all(axis=1)]
+    p = np.vstack((points, context.target.center))
     xy = np.unique(p @ projection[:, :3].T + projection[:, 3], axis=0)
     if len(xy) >= 3 and np.linalg.matrix_rank(xy - xy[0]) == 2:
         xy = xy[ConvexHull(xy).vertices]
@@ -39,10 +64,8 @@ def project_roi(context, projection, shape):
     raw = np.asarray(image, dtype=bool)
     if not raw.any():
         return raw
-    return (
-        distance_transform_edt(~raw)
-        <= 0.1 * context.scale * np.linalg.norm(projection[:, :3], ord=2) + 1
-    )
+    pad = min(0.1 * context.scale, 0.25 * np.ptp(p, axis=0).max())
+    return distance_transform_edt(~raw) <= pad * np.linalg.norm(projection[:, :3], ord=2) + 1
 
 
 def gate(mask, foreground, roi):
@@ -61,7 +84,7 @@ def gate(mask, foreground, roi):
         else "whole foreground"
         if ratio > 0.70
         else "insufficient ROI overlap"
-        if overlap < 0.24 or accepted.sum() < max(12, 0.0001 * fg.sum())
+        if overlap < 0.55 or accepted.sum() < max(12, 0.0001 * fg.sum())
         else None
     )
     return (np.zeros_like(m) if reason else accepted), {
@@ -85,11 +108,84 @@ class PrecomputedMaskVision:
                 reports[view.name] = {"status": "needs_hint", "reason": "missing mask"}
                 continue
             fg = view.foreground if view.foreground is not None else np.ones_like(view.mask)
+            if view.projection is None:
+                calibration = (
+                    view.base_foreground if view.base_foreground is not None else view.foreground
+                )
+                if calibration is None or not calibration.any():
+                    reports[view.name] = {
+                        "status": "needs_hint",
+                        "reason": "missing calibration silhouette",
+                    }
+                    continue
+                try:
+                    view = calibrate_cardinal(context, view, calibration)
+                except ValueError as exc:
+                    reports[view.name] = {"status": "needs_hint", "reason": str(exc)}
+                    continue
             roi = project_roi(context, view.projection, view.mask.shape)
             mask, reports[view.name] = gate(view.mask, fg, roi)
             if mask.any():
                 views.append(replace(view, mask=mask))
         return VisionResult(tuple(views), reports)
+
+
+def _foreground(image):
+    im = np.asarray(image, dtype=np.uint8)
+    if im.shape[2] == 4 and im[..., 3].min() < 128:
+        return im[..., 3] >= 128
+    rgb = im[..., :3].astype(float)
+    border = np.concatenate((rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]))
+    bg = np.median(border, axis=0)
+    noise = np.linalg.norm(border - bg, axis=1)
+    return np.linalg.norm(rgb - bg, axis=2) > max(4.0, 3 * np.median(noise))
+
+
+def _lab(rgb):
+    """sRGB (bytes) to CIE L*a*b*, D65; Euclidean distances are ΔE76."""
+    x = np.asarray(rgb, dtype=float)[..., :3] / 255
+    x = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    xyz = (
+        x
+        @ np.array(
+            [
+                [0.4124564, 0.2126729, 0.0193339],
+                [0.3575761, 0.7151522, 0.1191920],
+                [0.1804375, 0.0721750, 0.9503041],
+            ]
+        )
+        / [0.95047, 1, 1.08883]
+    )
+    f = np.where(xyz > (6 / 29) ** 3, np.cbrt(xyz), xyz / (3 * (6 / 29) ** 2) + 4 / 29)
+    return np.stack(
+        (116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])),
+        axis=-1,
+    )
+
+
+class ConceptColorVision:
+    """Combine a foreground matte with supplied masks, isolated part colors or silhouette changes."""
+
+    def observe(self, context, part):
+        palette = None
+        if part.exemplar is not None:
+            colors = part.exemplar[_foreground(part.exemplar)]
+            if len(colors):
+                colors = _lab(colors[:: max(1, len(colors) // 2048)])
+                palette = cKDTree(colors)
+        views = []
+        for v in part.views:
+            if v.image is not None:
+                fg = _foreground(v.image) if v.foreground is None else v.foreground
+                mask = v.mask
+                if mask is None and palette is not None:
+                    mask = np.zeros_like(fg)
+                    mask[fg] = palette.query(_lab(v.image[fg]))[0] <= 12  # ΔE, not RGB intensity
+                elif mask is None and v.base_foreground is not None:
+                    mask = fg & ~v.base_foreground
+                v = replace(v, foreground=fg, mask=mask, visible_only=True)
+            views.append(v)
+        return PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
 
 
 def _session(path):

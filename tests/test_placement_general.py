@@ -1,0 +1,124 @@
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from rigfit import Mesh, PartSpec, View
+from rigfit.core.topology import join_meshes, unit
+from rigfit.core.transforms import so3_exp, transform_mesh
+from rigfit.core.types import Target, VisionResult
+from rigfit.stages.placement import P0, P3
+from rigfit.stages.vision import ConceptColorVision, calibrate_cardinal, project_roi
+
+
+def _arch(angle):
+    a = np.linspace(-angle / 2, angle / 2, 33, endpoint=angle != 2 * np.pi)
+    v = np.concatenate(
+        [np.c_[0.5 * np.sin(a), np.full(len(a), y), 0.5 * np.cos(a)] for y in (-0.6, 0.6)]
+    )
+    i = np.arange(len(a) - int(angle != 2 * np.pi))
+    j = (i + 1) % len(a)
+    return Mesh(v, np.vstack((np.c_[i, j, j + len(a)], np.c_[i, j + len(a), i + len(a)])))
+
+
+def test_cardinal_calibration_and_concept_roi(context, box):
+    body = box(size=(2, 1, 3))
+    p = PartSpec("part", body)
+    ctx = context(body, p)
+    ctx = replace(ctx, target=Target(np.zeros(3), box(size=(0.5, 0.5, 0.6)).vertices, ctx.up))
+    rays = {}
+    views = []
+    for name in ("front", "left", "right", "back"):
+        fg = np.zeros((128, 128), bool)
+        half = 30 if name in ("front", "back") else 15
+        fg[19:110, 64 - half : 65 + half] = True
+        v = calibrate_cardinal(ctx, View(name), fg)
+        rays[name] = v.direction
+        xy = body.vertices @ v.projection[:, :3].T + v.projection[:, 3]
+        np.testing.assert_allclose(np.ptp(xy, axis=0), [2 * half, 90])
+        image = np.full((128, 128, 3), 127, np.uint8)
+        image[fg] = [40, 60, 140]
+        y = 22 if name == "back" else 60
+        image[y : y + 9, 60:69] = [190, 45, 20]
+        views.append(View(name=name, image=image))
+    np.testing.assert_allclose(rays["front"], -ctx.forward)
+    np.testing.assert_allclose(rays["left"], -unit(np.cross(ctx.forward, ctx.up)))
+    assert rays["front"] @ rays["left"] == 0
+    np.testing.assert_allclose(rays["left"], -rays["right"])
+    exemplar = np.zeros((15, 15, 4), np.uint8)
+    exemplar[2:-2, 2:-2] = [190, 45, 20, 255]
+    obs = ConceptColorVision().observe(ctx, replace(p, views=tuple(views), exemplar=exemplar))
+    assert {v.name for v in obs.views} == {"front", "left", "right"}
+    assert obs.diagnostics["back"]["status"] == "needs_hint"
+    for view in obs.views:
+        assert np.all(project_roi(ctx, view.projection, view.mask.shape)[view.mask])
+    bad = replace(p, views=(views[-1],), exemplar=exemplar)
+    result = P3().place(ctx, bad, body, ConceptColorVision().observe(ctx, bad))
+    assert "fallback" in result.diagnostics
+    np.testing.assert_allclose(
+        result.transform, P0().place(ctx, p, body, VisionResult(())).transform
+    )
+
+
+@pytest.mark.parametrize("native_y_up", [False, True])
+def test_open_arch_uses_local_region_and_not_remote_high_surface(context, box, native_y_up):
+    from rigfit import Asset, Skeleton
+
+    raw = _arch(np.pi)
+    matrix = np.eye(4)
+    matrix[:3, :3] = 8 * so3_exp([0, 0, np.pi / 2])
+    if native_y_up:
+        matrix[:3, :3] = so3_exp([-np.pi / 2, 0, 0]) @ matrix[:3, :3]
+    raw = transform_mesh(raw, matrix)
+    torso = box((0, 0, 0.4), (0.7, 1.1, 0.65))
+    head = box((0, -0.8, 1.5), (0.38, 0.47, 0.45))
+    mats = np.stack((np.eye(4), np.eye(4)))
+    mats[0, :3, 3] = [0, 0.28, 0.4]
+    mats[1, 1, 3] = -0.55
+    body = Asset((join_meshes((torso, head)),), Skeleton(("a", "b"), [-1, 0], mats))
+    part = PartSpec("part", raw, mode="rigid", bone_chain=("a", "b"), enclose=True)
+    ctx = context(body, part)
+    ctx = replace(ctx, target=replace(ctx.target, points=torso.vertices))
+    result = P0().place(ctx, part, raw, VisionResult(()))
+    v = result.mesh.vertices
+    assert result.diagnostics["minimum_scale"] == 0
+    assert 0.75 * torso.extent <= result.mesh.extent <= 1.35 * torso.extent
+    assert abs(np.median(v[:, 1])) < 0.18
+    assert torso.vertices[:, 2].max() - 0.25 <= v[:, 2].max() < head.vertices[:, 2].min()
+
+
+def test_local_tube_aperture_not_widest_section(context, box):
+    raw = _arch(2 * np.pi)
+    narrow = box((0, 0, 0), (0.32, 0.6, 0.35))
+    away = box((0, 1.5, 0), (2, 0.6, 1.8))
+    p = PartSpec("shell", raw, mode="wrap", enclose=True)
+    ctx = context(join_meshes((narrow, away)), p)
+    # A horizontal enclosing axis in an otherwise arbitrary assembly frame.
+    ctx = replace(
+        ctx,
+        up=np.array([0, 1.0, 0]),
+        forward=np.array([0, 0, 1.0]),
+        target=Target(np.zeros(3), narrow.vertices, np.array([0, 1.0, 0])),
+    )
+    res = P0().place(ctx, p, raw, VisionResult(()))
+    assert 0.3 < res.diagnostics["minimum_scale"] < 0.7
+    assert res.mesh.extent < 0.9
+
+
+def test_paired_components_and_forward_reflection(context, humanoid, box):
+    a = box((0, -0.4, 0), (0.18, 0.22, 0.25))
+    raw = join_meshes((a, box((0, 0.4, 0), (0.18, 0.22, 0.25))))
+    p = PartSpec("parts", raw, mode="paired_rigid", bones=("LeftFoot", "RightFoot"))
+    out = P0().place(context(humanoid, p), p, raw, VisionResult(()))
+    assert set(out.vertex_joints) == {3, 4}
+    for j in (3, 4):
+        x = out.mesh.vertices[out.vertex_joints == j].mean(0)
+        assert x[0] == pytest.approx(humanoid.skeleton.globals()[j, 0, 3], abs=0.03)
+    foot = join_meshes((box(size=(0.1, 0.12, 0.35)), box((0, -0.1, -0.12), (0.12, 0.22, 0.08))))
+    p = PartSpec("one", foot, mode="single_boot", bone="LeftFoot")
+    ctx = context(humanoid, p)
+    out = P0().place(ctx, p, foot, VisionResult(()))
+    for lo, hi, _ in out.instances:
+        v = out.mesh.vertices[lo:hi]
+        toe = v[len(a.vertices) :].mean(0) - v[: len(a.vertices)].mean(0)
+        assert toe @ ctx.forward > 0 and toe @ ctx.up < 0

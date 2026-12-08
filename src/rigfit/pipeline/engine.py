@@ -31,7 +31,7 @@ __all__ = ["RigFitPipeline", "fit"]
 
 
 def _order(parts):
-    remaining = {p.name: p for p in parts}
+    remaining = {p.name: p for p in sorted(parts, key=lambda p: p.layer)}
     for p in parts:
         missing = set(p.over) - remaining.keys() - {"base"}
         if missing:
@@ -219,6 +219,7 @@ class RigFitPipeline:
                 mesh = join_meshes(tuple(replace(m, skin=None) for m in src.meshes), name)
                 joint_hint = (
                     part.bone
+                    or part.bones
                     or part.bone_chain
                     or part.region
                     or (isinstance(part.anchor, str) and part.anchor not in spec.sockets)

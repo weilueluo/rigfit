@@ -61,7 +61,7 @@ class BasePreset:
         bone = part.bone or (region if skeleton is not None else None)
         if isinstance(part.anchor, str) and part.anchor not in assembly.sockets:
             bone = bone or part.anchor
-        chain = tuple(self.joint(skeleton, name) for name in part.bone_chain)
+        chain = tuple(self.joint(skeleton, name) for name in (part.bone_chain or part.bones))
         j = self.joint(skeleton, bone) if bone is not None else (chain[0] if chain else None)
         all_points = body.vertices
         points = all_points
@@ -87,6 +87,21 @@ class BasePreset:
                 w = body.skin.values * np.isin(body.skin.joints, chain or (j,))
                 selected = w.sum(1) > 0.25
                 points = all_points[selected]
+            else:
+                # With no skin donor, use the requested bones' Voronoi cells,
+                # not the bounding box of the entire assembly.
+                distance = np.full(len(all_points), np.inf)
+                labels = np.zeros(len(all_points), int)
+                for i, head in enumerate(world[:, :3, 3]):
+                    kids = world[skeleton.parents == i, :3, 3]
+                    end = kids.mean(0) if len(kids) else head
+                    d = end - head
+                    rel = all_points - head
+                    u = np.clip(rel @ d / (d @ d or 1.0), 0, 1)
+                    ds = np.linalg.norm(rel - u[:, None] * d, axis=1)
+                    better = ds < distance
+                    labels[better], distance[better] = i, ds[better]
+                points = all_points[np.isin(labels, chain or (j,))]
             if part.mode == "single_boot" and other is None:
                 for role, opposite in self.opposites.items():
                     names = (role, *self.aliases.get(role, ()))
@@ -97,6 +112,16 @@ class BasePreset:
                             break
                     if other is not None:
                         break
+                if other is None:
+                    side = unit(np.cross(assembly.forward, assembly.up))
+                    origin = world[skeleton.parents < 0, :3, 3].mean(0)
+                    heads = world[:, :3, 3]
+                    lateral = (heads - origin) @ side
+                    projected = heads[j] - 2 * lateral[j] * side
+                    error = np.linalg.norm(heads - projected, axis=1)
+                    error[lateral * lateral[j] >= 0] = np.inf
+                    if error.min() < abs(lateral[j]):
+                        other = int(error.argmin())
         anchor = assembly.sockets.get(part.anchor) if isinstance(part.anchor, str) else part.anchor
         if isinstance(part.anchor, str) and anchor is None:
             anchor = world[self.joint(skeleton, part.anchor), :3, 3]

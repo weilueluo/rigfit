@@ -16,7 +16,7 @@ from rigfit.ports.registry import PluginUnavailable
 
 __all__ = ["W0", "W2", "W3", "bind_unpose", "quantize"]
 
-_RIGID = {"rigid", "single_boot", "paired_rigid", "hinge", "socket"}
+_RIGID = {"rigid", "single_boot", "paired_rigid", "hinge", "socket", "cap"}
 
 
 def quantize(weights, width=4):
@@ -349,9 +349,12 @@ class W0:
         if self.backend is None:
             w = donor[cKDTree(posed_donor.vertices).query(x)[1]] if donor is not None else fallback
         elif part.mode in _RIGID:
-            joints = _rigid(ctx, part, mesh, placement.instances, head, tail)
+            joints = placement.vertex_joints
+            if joints is None:
+                joints = _rigid(ctx, part, mesh, placement.instances, head, tail)
             w = _one_hot(joints, n)
-            x, info["rigid_clearance"] = _harmonize(ctx, mesh, joints)
+            if part.mode not in ("hinge", "socket"):
+                x, info["rigid_clearance"] = _harmonize(ctx, mesh, joints)
             hit = surface.closest(x)
             tri = posed_donor.faces[hit.faces]
         else:

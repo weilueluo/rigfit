@@ -44,7 +44,7 @@ print(result.report.status, result.report.qa["fitted"]["raw_crossings"])
 | `contact` | `S0` unchanged; `S2` welded projective dynamics with unilateral multipliers; `S5` extension slot |
 | `weights` | `W0` nearest vertex; `W2` screened biharmonic transfer with SuperLU; `W3` with Cholespy |
 | `culling` | `C0` keep all faces; `C1` rest rays; `C2` rest and pose-sweep rays |
-| `vision` | `null`, `masks`, `onnx` |
+| `vision` | `null`, `masks`, `concept` (cardinal silhouettes / isolated color exemplar), `onnx` |
 
 Use the same names on the CLI, for example `rigfit fit assembly.json -o raw.glb --contact S0 --weights W0 --culling C0`. Run `rigfit plugins` for installed names and long-form aliases. `S5` requires a plugin; it does not fall back to `S2`.
 
