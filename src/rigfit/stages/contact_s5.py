@@ -387,6 +387,8 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
 class S5:
     """Mode-aware welded clearance with exact rest audits on the exported topology."""
 
+    yields_under_shell = True
+
     def _fallback(self, ctx, part, placement, w, reason):
         source = placement.mesh
         welded = replace(placement, mesh=source.with_vertices(w.vertices[w.inverse]))
@@ -584,6 +586,7 @@ class S5:
                         ground,
                         ceiling,
                         rows,
+                        lined=bool(ctx.yieldable and placement.enclosed),
                     )
                 )
                 for j, (v, used, report) in zip(group, solved):

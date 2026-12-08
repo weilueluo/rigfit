@@ -461,10 +461,16 @@ class StageContext:
     up: NDArray
     forward: NDArray
     config: FitConfig
+    yieldable: tuple[str, ...] = ()
+    lined_supports: tuple[str, ...] = ()
 
     @property
     def scale(self):
         return self.body.extent
+
+    @property
+    def shell_gap_ratio(self):
+        return self.config.gap_ratio * (1 + 1.5 * len(self.yieldable))
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -481,6 +487,7 @@ class PlacementResult:
     instances: tuple[tuple[int, int, int], ...] = ()
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
     vertex_joints: NDArray | None = None
+    enclosed: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False)

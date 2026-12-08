@@ -247,6 +247,8 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=()
         sections.extend(cage)
     if len(sections) < 2:
         return False, 0.0, 0.0
+    prior_surfaces = tuple(s for s in prior_surfaces if s.mesh.name not in ctx.yieldable)
+    diameter_gap = 2 * ctx.scale * ctx.shell_gap_ratio
     # Size only against a local, anatomically referenced ring. A long hem
     # must never turn a detected cavity into an external seat.
     if ctx.target.joint is not None:
@@ -256,9 +258,7 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=()
     section = relative[along <= np.quantile(along, 0.4)]
     if prior_surfaces and region is None:
         region = _region(ctx, part)[2].max()
-    widths = _ring_widths(
-        body, center, world, section, prior_surfaces, region, ctx.scale * 1e-8
-    )
+    widths = _ring_widths(body, center, world, section, prior_surfaces, region, ctx.scale * 1e-8)
     diam = d[sections, :16] + d[sections, 16:]
     estimates = []
     for i, ring in zip(sections, diam):
@@ -267,21 +267,15 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=()
             mask = ok[i] & inward[i]
             both = mask[:16] & mask[16:] & valid
             if both.any():
-                estimates.append(
-                    np.median((widths[both] + 2 * ctx.scale * ctx.config.gap_ratio) / ring[both])
-                )
+                estimates.append(np.median((widths[both] + diameter_gap) / ring[both]))
             elif np.isfinite(widths).any():
                 estimates.append(
-                    (np.median(widths[np.isfinite(widths)]) + 2 * ctx.scale * ctx.config.gap_ratio)
+                    (np.median(widths[np.isfinite(widths)]) + diameter_gap)
                     / (2 * np.quantile(d[i, mask], 0.375))
                 )
             continue
         if valid.sum() >= 4:
-            estimates.append(
-                np.quantile(
-                    (widths[valid] + 2 * ctx.scale * ctx.config.gap_ratio) / ring[valid], 0.85
-                )
-            )
+            estimates.append(np.quantile((widths[valid] + diameter_gap) / ring[valid], 0.85))
     right = unit(np.cross(ctx.up, ctx.forward))
     lateral = np.abs(world @ right) > 0.9
     frontal = np.abs(world @ ctx.forward) > 0.9
@@ -404,6 +398,27 @@ def _layer_cost(lower, q, n, body_depth, region, gap):
     return (np.mean(between) + 2 * np.mean(np.maximum(0, top + gap))) / region
 
 
+def _hang_relief(surface, up, normal):
+    """Extra material length needed to follow the exposed rigid profile under gravity."""
+    side, v = unit(np.cross(up, normal)), surface.mesh.vertices
+    if not side.any():
+        return 0.0
+    h, w, depth = v @ up, v @ side, v @ normal
+    heights = h.min() + np.linspace(0.1, 0.9, 25) * np.ptp(h)
+    if not np.ptp(heights):
+        return 0.0
+    widths = np.median(w) + np.linspace(-0.3, 0.3, 11) * np.ptp(w)
+    start = depth.max() + 0.01 * surface.scale
+    q = heights[:, None, None] * up + widths[None, :, None] * side + start * normal
+    reach = start - surface.rays(q.reshape(-1, 3), -normal).reshape(len(heights), len(widths))
+    exposed = reach > np.median(depth)
+    pairs = exposed[1:] & exposed[:-1]
+    if not pairs.any():
+        return 0.0
+    slope = (reach[1:][pairs] - reach[:-1][pairs]) / (heights[1] - heights[0])
+    return float(np.mean(np.hypot(1, slope) - 1))
+
+
 def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
     target, up, forward = ctx.target, ctx.up, ctx.forward
     basis, center, ext = _region(ctx, part)
@@ -430,6 +445,10 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
     if prior_surfaces is None:
         prior_surfaces = tuple(Surface(m) for m in ctx.colliders[1:])
     lower = [s for s in prior_surfaces if s.mesh.name in part.over]
+    relief = [
+        sum(_hang_relief(s, up, n) for s in lower if s.mesh.name in ctx.lined_supports)
+        for n in support_axes
+    ]
     heights = [
         support_level((body, *lower), center, n, target.points, region) + gap for n in support_axes
     ]
@@ -579,6 +598,8 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
                         hit = body.closest(q)
                 if seated:
                     loss += 0.25 * np.ptp(x @ n) / mesh.extent + 0.12 * abs(axis @ n) - 0.4 * arch
+                    if hanging:
+                        loss += relief[k]
                     if lower:
                         loss += _layer_cost(lower, q, n, (q - hit.points) @ n, region, gap)
                         # A small embedded corner is easily hidden by an otherwise
@@ -600,6 +621,7 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
                         mat,
                         floor,
                         n if seated and supported_chain else None,
+                        enclosed,
                     )
                 )
     if not candidates:
@@ -611,6 +633,6 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
         broken = best_sym < 0.02 and sym > max(0.04, 3 * best_sym)
         return broken, not coaxial, loss
 
-    _, _, _, mat, floor, support = min(candidates, key=rank)
+    _, _, _, mat, floor, support, enclosed = min(candidates, key=rank)
     result = mat, pivot, floor
-    return (*result, support) if return_support else result
+    return (*result, support, enclosed) if return_support else result

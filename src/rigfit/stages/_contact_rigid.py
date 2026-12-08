@@ -24,6 +24,48 @@ def _indices(depth, uniform, deepest):
     return np.union1d(stride, top)
 
 
+def _lining_samples(mesh, axis, gap):
+    """Material points on the cavity side, including the space reserved for the cloth."""
+    from ._contact_yield import _origins
+
+    basis = unit(np.cross(axis, np.eye(3)[np.abs(axis).argmin()]))
+    phi = np.arange(48) * (2 * np.pi / 48)
+    directions = np.cos(phi)[:, None] * basis + np.sin(phi)[:, None] * np.cross(axis, basis)
+    levels = np.quantile(mesh.vertices @ axis, [0.01, 0.99])
+    heights = np.repeat(np.linspace(*levels, 20), len(phi))
+    surface = Surface(mesh)
+    origin = _origins(surface, axis, heights)
+    if origin is None:
+        return mesh.vertices[:0]
+    d = np.tile(directions, (20, 1))
+    t = surface.rays(origin, d)
+    ok = np.isfinite(t) & (t > gap)
+    return origin[ok] + (t[ok] - gap)[:, None] * d[ok]
+
+
+def _upper_crossings(mesh, field, vertical, cap):
+    """A percentile rim can clear the neck while a few real triangles still cross it."""
+
+    def upper(m):
+        used = (m.vertices @ vertical)[m.faces].max(1) >= cap
+        return Mesh(m.vertices, m.faces[used])
+
+    top = upper(mesh)
+    if not len(top.faces):
+        return 0
+    result = 0
+    for surface in field.surfaces:
+        obstacle = upper(surface.mesh)
+        if not len(obstacle.faces):
+            continue
+        for src, dst in ((top, obstacle), (obstacle, top)):
+            seg = edges(src.faces)
+            for ei, fi in crossing_pairs(src, seg, dst):
+                points = _intercepts(src.vertices[seg[ei]], dst.vertices[dst.faces[fi]])
+                result += int(np.count_nonzero(points @ vertical >= cap))
+    return result
+
+
 class _Simplices:
     def __init__(self, surface, e):
         self.surface, self.e = surface, e
@@ -144,6 +186,8 @@ def fit_instances(
     ground=None,
     ceiling=None,
     rim_rows=None,
+    *,
+    lined=False,
 ):
     """Solve one similarity, or its reflected copies, in a shared tangent space."""
     extent = max(min(m.extent for m in meshes), np.finfo(float).tiny)
@@ -171,6 +215,14 @@ def fit_instances(
     obstacles = [_Simplices(s, e) for s, e in zip(field.surfaces, field.edges)]
     systems = [_system(field, m, c, obstacles, gap, extent) for m, c in zip(meshes, pivots)]
     attachment = np.array([0.25] * 6 + [0.5])
+    max_scale = 1.15
+    if lined:
+        # The cavity was sized to the wearer, not the billowing cloth. Allow radial
+        # relief of a few working clearances, not another unconstrained garment size.
+        arm = meshes[0].vertices - pivots[0]
+        radial = arm - (arm @ axis)[:, None] * axis
+        radius = np.median(np.linalg.norm(radial, axis=1))
+        max_scale = min(max_scale, 1 + 2.75 * gap / max(radius, extent * 1e-8))
     if ceiling is not None:
         vertical, cap = ceiling
         rims = [
@@ -188,7 +240,7 @@ def fit_instances(
     def pose(p, bound=limit):
         p = projection @ p
         t = bounded_translation(p[:3] * extent, bound)
-        angle, log_s = _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(1.15))
+        angle, log_s = _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(max_scale))
         if ceiling is not None:
             # A single downward translation preserves both proper similarity and reflection.
             scale = np.exp(log_s)
@@ -197,7 +249,12 @@ def fit_instances(
                 local_up = so3_exp(mirror[3:6, 3:6] @ angle).T @ vertical
                 tops.append(base + scale * np.quantile(arm @ local_up, 0.98))
             excess = max(tops) + t @ vertical - cap
-            if excess > 0:
+            pinned = (
+                lined
+                and abs(max(base + np.quantile(arm @ vertical, 0.98) for arm, base in rims) - cap)
+                < 1e-7 * extent
+            )
+            if excess > 0 or pinned:
                 # Scaling about the pivot can require extra axial travel to pin the rim.
                 vertical_slack = max(0.0, scale - 1.0) * extent + bound
                 if fixed or excess > vertical_slack + 1e-12 * extent:
@@ -289,6 +346,11 @@ def fit_instances(
 
         for alpha in (1, 0.75, 0.5, 0.25):
             consider(pose(alpha * p) if ceiling is not None else alpha * p)
+        if lined and sagittal is not None:
+            front = unit(np.cross(sagittal.side, axis))
+            for size in (1, (1 + max_scale) / 2, max_scale):
+                for shift in (-transverse, 0.0, transverse):
+                    consider(pose(np.r_[shift * front / extent, p[3:6], np.log(size)]))
         if initial.any():
             normals = []
             for m, mirror in zip(meshes, mirrors):
@@ -334,6 +396,67 @@ def fit_instances(
                     if scale >= 0.95:
                         consider(pose(np.r_[t / extent, best_p[3:6], np.log(scale)], expanded))
         p, state = best_p, best_state
+    if lined and axis.any() and sagittal is not None and len(meshes) == 1 and initial.any():
+        # An edge count cannot distinguish an isolated shoulder witness from a whole
+        # hem with no room for cloth. Rank feasible similarities by lining clearance.
+        lining = _lining_samples(meshes[0], axis, gap) - pivots[0]
+        if len(lining):
+
+            def clearance(trial):
+                q = (
+                    pivots[0]
+                    + trial[:3] * extent
+                    + np.exp(trial[6]) * (lining @ so3_exp(trial[3:6]).T)
+                )
+                sd = field.ordered_sample(q)[0]
+                return np.clip(gap - sd, 0, max(4 * gap, extent * 1e-6)).mean()
+
+            choices = [(clearance(p), p)]
+            front = unit(np.cross(sagittal.side, axis))
+            for size in (1, (1 + max_scale) / 2, max_scale):
+                for shift in (-transverse, 0, transverse):
+                    for tilt in (-6, -3, 0, 3, 6):
+                        trial = pose(
+                            np.r_[
+                                shift * front / extent,
+                                np.deg2rad(tilt) * sagittal.side,
+                                np.log(size),
+                            ]
+                        )
+                        if trial is not None:
+                            choices.append((clearance(trial), trial))
+            for _, trial in sorted(choices, key=lambda row: row[0]):
+                if trial is p or np.all(audit(trial) <= initial):
+                    p, state = trial, evaluate(trial)
+                    break
+            if ceiling is not None:
+                vertical, cap = ceiling
+
+                def upper(trial):
+                    return _upper_crossings(
+                        Mesh(output(trial)[0][0], meshes[0].faces), field, vertical, cap
+                    )
+
+                tip = upper(p)
+                if tip:
+                    # Preserve the selected size. Relieve protruding rim corners without
+                    # sacrificing the lining to clear an unrelated lower-body witness.
+                    start = p.copy()
+                    best = (tip, clearance(p), 0.0)
+                    for tilt in (0, -2, 2, -4, 4, -6, 6):
+                        for shift in (0, -0.5 * transverse, 0.5 * transverse):
+                            trial = start.copy()
+                            trial[3:6] += np.deg2rad(tilt) * sagittal.side
+                            trial[:3] += shift * front / extent
+                            trial = pose(trial)
+                            if trial is None:
+                                continue
+                            crosses = upper(trial)
+                            if crosses >= tip:
+                                continue
+                            key = (crosses, clearance(trial), np.linalg.norm(trial - start))
+                            if key < best and np.all(audit(trial) <= initial):
+                                p, state, best = trial, evaluate(trial), key
     if ground is not None and np.any(p):
         # Preserve the measured distal support after rotation and scaling. A
         # projected similarity still has to satisfy both attachment and exact

@@ -12,7 +12,7 @@ from rigfit.core.topology import components, join_meshes, unit
 from rigfit.core.transforms import apply, mirror, so3_exp, transform_mesh
 from rigfit.core.types import Mesh, PlacementResult
 
-from ._placement_geometry import _aperture, _region, contact_level, seat_chain, support_level
+from ._placement_geometry import _cavity, _region, contact_level, seat_chain, support_level
 from ._placement_geometry import affine as _affine
 from ._placement_geometry import prior as _prior
 
@@ -515,15 +515,22 @@ class P0:
             raise ValueError("placement requires a nonzero triangle mesh")
         if part.preplaced:
             out, instances, joints = _materialize(ctx, part, mesh, np.eye(4))
+            enclosed = part.enclose is True
+            if ctx.yieldable and part.enclose is None:
+                pivot = (mesh.vertices.min(0) + mesh.vertices.max(0)) / 2
+                enclosed = _cavity(
+                    ctx, part, Surface(mesh), Surface(ctx.body), pivot, np.eye(3), pivot
+                )[0]
             return PlacementResult(
                 out,
                 np.eye(4),
                 instances=instances,
                 diagnostics={"preplaced": True},
                 vertex_joints=joints,
+                enclosed=enclosed,
             )
         prior_surfaces = tuple(Surface(m) for m in ctx.colliders[1:])
-        mat, pivot, lower, chain_support = _prior(
+        mat, pivot, lower, chain_support, prior_enclosed = _prior(
             ctx, part, mesh, return_support=True, prior_surfaces=prior_surfaces
         )
         details = {"minimum_scale": float(lower)}
@@ -533,7 +540,7 @@ class P0:
         def materialize(matrix):
             return _materialize(ctx, part, mesh, matrix, chain_support)
 
-        def finish(matrix, material, report, anatomical=None):
+        def finish(matrix, material, report, anatomical=None, enclosed=prior_enclosed):
             if self.view_count == 4 and not np.array_equal(matrix, prior):
                 if anatomical is None:
                     anatomical = materialize(prior)
@@ -542,6 +549,7 @@ class P0:
                 )
                 if rise > 0.025 * ctx.scale:
                     matrix, material = prior, anatomical
+                    enclosed = prior_enclosed
                     report = {
                         "minimum_scale": float(lower),
                         "views": [],
@@ -551,7 +559,12 @@ class P0:
                     }
             out, instances, joints = material
             return PlacementResult(
-                out, matrix, instances=instances, vertex_joints=joints, diagnostics=report
+                out,
+                matrix,
+                instances=instances,
+                vertex_joints=joints,
+                diagnostics=report,
+                enclosed=enclosed,
             )
 
         if len(views) > 1 and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15)):
@@ -581,6 +594,7 @@ class P0:
             partial_names = {v.name for v in support}
             views = [v for v in views if v.name not in partial_names]
             details["views"] = [v.name for v in views]
+        enclosed = prior_enclosed
         if views:
             score = _scores(ctx, views)
             bounded = self.view_count == 4
@@ -596,7 +610,7 @@ class P0:
                 mat, loss = _register(ctx, mesh, prior, pivot, views, lower, score, bounded=bounded)
             scale = np.cbrt(np.linalg.det(mat[:3, :3]))
             _, center, spans = _region(ctx, part)
-            floor = _aperture(
+            enclosed, floor, _ = _cavity(
                 ctx,
                 part,
                 Surface(mesh),
@@ -633,7 +647,8 @@ class P0:
                 out, instances, joints = materialize(mat)
         if "fallback" in details:
             details["minimum_scale"] = float(lower)
-        return finish(mat, (out, instances, joints), details)
+            enclosed = prior_enclosed
+        return finish(mat, (out, instances, joints), details, enclosed=enclosed)
 
 
 class P1(P0):
