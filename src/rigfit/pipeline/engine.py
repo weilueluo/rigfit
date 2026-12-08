@@ -1,0 +1,355 @@
+"""Resolve adapters, fit layers in order, and keep collision and display assets separate."""
+
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+
+from rigfit.codecs.spec_io import load_spec
+from rigfit.core.bvh import Surface
+from rigfit.core.topology import join_meshes, unit
+from rigfit.core.transforms import evaluate, pose_samples
+from rigfit.core.types import (
+    AssemblySpec,
+    Asset,
+    FitConfig,
+    FitReport,
+    FitResult,
+    Mesh,
+    PartSpec,
+    PlacementResult,
+    StageContext,
+    VisionResult,
+)
+from rigfit.ports import Registry
+from rigfit.stages.qa import layer_stack, measure_shape, pose_stress
+
+__all__ = ["RigFitPipeline", "fit"]
+
+
+def _order(parts):
+    remaining = {p.name: p for p in parts}
+    for p in parts:
+        missing = set(p.over) - remaining.keys() - {"base"}
+        if missing:
+            raise ValueError(f"{p.name}: unknown lower layers {sorted(missing)}")
+    while remaining:
+        ready = next((p for p in remaining.values() if not (set(p.over) & remaining.keys())), None)
+        if ready is None:
+            raise ValueError(
+                "layer cycle: "
+                + ", ".join(f"{p.name} over {list(p.over)}" for p in remaining.values())
+            )
+        yield remaining.pop(ready.name)
+
+
+def _geometry(meshes):
+    return join_meshes([Mesh(m.vertices, m.faces) for m in meshes], "base")
+
+
+def _poses(asset, config):
+    rest = asset.skeleton.palette() if asset.skeleton else None
+    fit = asset.skeleton.palette(config.fit_pose) if asset.skeleton else None
+    extra = pose_samples(asset, config)
+    if fit is not None and not np.array_equal(fit, rest):
+        extra = (fit, *extra)
+    poses, seen = [], set()
+    for p in (rest, *extra):
+        key = None if p is None else p.tobytes()
+        if key not in seen:
+            seen.add(key)
+            poses.append(p)
+    return fit, tuple(poses)
+
+
+def _axes(spec):
+    up, front = unit(spec.up), np.asarray(spec.forward, float)
+    if up.shape != (3,) or front.shape != (3,):
+        raise ValueError("up and forward need three coordinates")
+    front = unit(front - up * (front @ up))
+    if not np.isfinite([up, front]).all() or not up.any() or not front.any():
+        raise ValueError("up and forward must define independent finite directions")
+    return up, front
+
+
+def _base_at(asset, palette):
+    posed = tuple(evaluate(m, palette) for m in asset.meshes)
+    if any(m.skin is None for m in posed) and any(m.skin is not None for m in posed):
+        return _geometry(posed)
+    return join_meshes(posed, "base")
+
+
+def _wall_pairs(part, placement):
+    if not placement.instances:
+        return part.wall_pairs
+    return [(lo + a, lo + b) for lo, _, _ in placement.instances for a, b in part.wall_pairs]
+
+
+def _alias(path, other):
+    return path.resolve() == other.resolve() or (
+        path.exists() and other.exists() and path.samefile(other)
+    )
+
+
+class RigFitPipeline:
+    def __init__(self, config=None, *, registry=None):
+        self.config = config or FitConfig()
+        self.registry = registry or Registry()
+
+    def _codec(self, path, override=None):
+        if override is not None:
+            return self.registry.resolve("codecs", override)
+        suffix = Path(path).suffix.lower()
+        for name in self.registry.names("codecs"):
+            impl = self.registry.resolve("codecs", name)
+            if suffix in impl.extensions:
+                return impl
+        raise ValueError(f"no codec for {suffix!r}")
+
+    def read(self, source, *, codec=None) -> Asset:
+        if isinstance(source, Asset):
+            return source
+        if isinstance(source, Mesh):
+            return Asset((source,))
+        return self._codec(source, codec).read(Path(source))
+
+    def inspect(self, source):
+        asset = self.read(source, codec=self.config.codec)
+        return {
+            "meshes": [
+                {
+                    "name": m.name,
+                    "vertices": len(m.vertices),
+                    "triangles": len(m.faces),
+                    "skinned": m.skin is not None,
+                    "materials": len(m.materials),
+                }
+                for m in asset.meshes
+            ],
+            "joints": list(asset.skeleton.names) if asset.skeleton else [],
+            "animations": [c.name for c in asset.animations],
+            "culled": asset.culled,
+        }
+
+    def qa(self, source, *, reference=None):
+        asset = self.read(source, codec=self.config.codec)
+        if asset.culled and reference is None:
+            raise ValueError("QA needs the unculled assembly; pass reference")
+        base = self.read(reference, codec=self.config.codec) if reference is not None else asset
+        if base.culled:
+            raise ValueError("reference is marked as a culled display")
+        if reference is not None:
+            a, b = asset.skeleton, base.skeleton
+            if (a is None) != (b is None) or (
+                a is not None
+                and (
+                    a.names != b.names
+                    or not np.allclose(a.inverse_bind_matrices, b.inverse_bind_matrices)
+                    or not np.allclose(a.rest_local, b.rest_local)
+                    or not np.array_equal(a.parents, b.parents)
+                )
+            ):
+                raise ValueError("reference uses a different joint palette")
+        layers = {"base": base.meshes[: base.base_mesh_count]}
+        for i, m in enumerate(asset.meshes[asset.base_mesh_count :]):
+            key = m.name if m.name not in layers else f"{m.name}#{i}"
+            layers[key] = m
+        _, palettes = _poses(asset, self.config)
+        return pose_stress(layers, palettes)
+
+    def _fit(self, spec, cfg):
+        resolve = self.registry.resolve
+        adapter = resolve("presets", cfg.preset or spec.preset)
+        placement, contact, transfer, culling, vision = (
+            resolve(group, choice)
+            for group, choice in (
+                ("placement_solvers", cfg.placement),
+                ("contact_solvers", cfg.contact),
+                ("weight_solvers", cfg.weights),
+                ("culling_solvers", cfg.culling),
+                ("vision_providers", cfg.vision),
+            )
+        )
+        asset = self.read(spec.base, codec=cfg.codec)
+        if asset.culled:
+            raise ValueError("fit requires an unculled base")
+        palette, samples = _poses(asset, cfg)
+        body = _base_at(asset, palette)
+        if not body.extent or not len(body.faces):
+            raise ValueError("base needs nonzero triangle geometry")
+        donors = tuple(m for m in asset.meshes if m.skin is not None)
+        bind = join_meshes(donors, "base") if donors else _geometry(asset.meshes)
+        up, forward = _axes(spec)
+        # Harmonization compares other poses to the actual fitting frame.
+        motion = tuple(p for p in samples if p is not None and not np.array_equal(p, palette))
+        posed = [[_base_at(asset, p)] for p in motion]
+        lower = [body]
+        places, contacts, skins, parts = {}, {}, {}, {}
+        raw = {"base": body}
+        raw_surfaces = [Surface(body)] if cfg.qa else []
+        for part in _order(spec.parts):
+            name = part.name
+            if any(k != "base" and k not in skins for k in part.over):
+                placed = PlacementResult(
+                    None, None, "needs_hint", diagnostics={"reason": "lower layer abstained"}
+                )
+            else:
+                src = self.read(part.mesh, codec=cfg.codec)
+                mesh = join_meshes(tuple(replace(m, skin=None) for m in src.meshes), name)
+                target = adapter.target(spec, part, body, asset.skeleton, palette)
+                ctx = StageContext(
+                    body,
+                    bind,
+                    asset.skeleton,
+                    palette,
+                    motion,
+                    tuple(lower),
+                    tuple(tuple(stack) for stack in posed),
+                    target,
+                    up,
+                    forward,
+                    cfg,
+                )
+                obs = (
+                    VisionResult(())
+                    if getattr(placement, "view_count", None) == 0 or part.preplaced
+                    else vision.observe(ctx, part)
+                )
+                placed = placement.place(ctx, part, mesh, obs)
+            places[name] = placed
+            parts[name] = {"placement": placed.status, "diagnostics": dict(placed.diagnostics)}
+            if placed.status != "placed":
+                continue
+            if placed.mesh is None:
+                raise ValueError(f"{name}: placement returned no mesh")
+            contacts[name] = contact.solve(ctx, part, placed)
+            skin = transfer.transfer(ctx, part, placed, contacts[name])
+            skin = replace(
+                skin, mesh=replace(skin.mesh, name=name), fitted=replace(skin.fitted, name=name)
+            )
+            skins[name] = skin
+            parts[name].update(
+                contact_max_violation_m=contacts[name].max_violation_m, skin=dict(skin.diagnostics)
+            )
+            raw[name] = placed.mesh
+            if cfg.qa:
+                points = placed.mesh.vertices[np.unique(placed.mesh.faces)]
+                distances = np.concatenate([s.signed_distance(points) for s in raw_surfaces])
+                depth = -distances[distances < 0] * 1000
+                parts[name]["shape"] = measure_shape(
+                    placed.mesh,
+                    skin.fitted,
+                    mode=part.mode,
+                    wall_pairs=_wall_pairs(part, placed),
+                    initial_penetration_mm=float(np.percentile(depth, 99)) if len(depth) else 0.0,
+                    gap_m=ctx.scale * cfg.gap_ratio,
+                    scale=ctx.scale,
+                )
+                raw_surfaces.append(Surface(placed.mesh))
+            lower.append(skin.fitted)
+            for p, stack in zip(motion, posed):
+                stack.append(evaluate(skin.mesh, p))
+        bound = tuple(v.mesh for v in skins.values())
+        refs = replace(asset, meshes=(*asset.meshes, *bound), base_mesh_count=len(asset.meshes))
+        exports = [culling.cull(m, bound, samples, cfg) for m in asset.meshes]
+        removed = sum(int(e.removed.sum()) for e in exports)
+        display = replace(
+            refs, meshes=tuple(e.display for e in exports) + bound, culled=bool(removed)
+        )
+        metrics = {}
+        if cfg.qa:
+            metrics["placed"] = layer_stack(raw)
+            metrics["fitted"] = layer_stack(
+                {"base": body, **{k: s.fitted for k, s in skins.items()}}
+            )
+            metrics["pose_stress"] = pose_stress(
+                {"base": asset.meshes, **dict(zip(skins, bound))}, samples, raw_seams=raw
+            )
+        status = "fitted" if len(places) == len(skins) else "needs_hint"
+        report = FitReport(
+            status,
+            parts,
+            metrics,
+            {
+                "removed_faces": removed,
+                "poses_sampled": max(e.poses_sampled for e in exports),
+                "export_only": True,
+            },
+        )
+        return FitResult(refs, display, places, contacts, skins, report)
+
+    def fit(
+        self, base, parts=None, *, config=None, output=None, reference_output=None
+    ) -> FitResult:
+        cfg = config or self.config
+        if isinstance(base, (str, Path)) and Path(base).suffix.lower() in (
+            ".yaml",
+            ".yml",
+            ".json",
+        ):
+            base = load_spec(base)
+        if isinstance(base, AssemblySpec):
+            if parts is not None:
+                raise ValueError("parts already specified in AssemblySpec")
+            spec = base
+        else:
+            specs = []
+            for i, p in enumerate(parts or ()):
+                if isinstance(p, PartSpec):
+                    specs.append(p)
+                else:
+                    name = (
+                        p.name
+                        if isinstance(p, Mesh)
+                        else Path(p).stem
+                        if isinstance(p, (str, Path))
+                        else f"part_{i}"
+                    )
+                    specs.append(PartSpec(name, p))
+            spec = AssemblySpec(base, tuple(specs))
+        result = self._fit(spec, cfg)
+        if output is not None and result.report.status == "fitted":
+            protected = [
+                Path(p)
+                for p in (spec.base, *(p.mesh for p in spec.parts))
+                if isinstance(p, (str, Path))
+            ]
+            self.write(
+                result,
+                output,
+                reference_output=reference_output,
+                protected=protected,
+                codec=cfg.codec,
+            )
+        return result
+
+    def write(self, result, path, *, reference_output=None, protected=(), codec=None):
+        if result.report.status != "fitted":
+            raise ValueError("abstained placements cannot be exported")
+        path = Path(path)
+        files = [(path, result.display)]
+        if reference_output is not None or result.display.culled:
+            ref = (
+                Path(reference_output)
+                if reference_output
+                else path.with_name(path.stem + ".unculled.glb")
+            )
+            if _alias(path, ref):
+                raise ValueError("reference and display must have distinct paths")
+            files.insert(0, (ref, result.reference))
+        if any(_alias(dest, Path(src)) for dest, _ in files for src in protected):
+            raise ValueError("output must not overwrite an input asset")
+        for dest, asset in files:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            pending = dest.with_name(f".{dest.stem}-{uuid4().hex}{dest.suffix}")
+            try:
+                self._codec(dest, codec).write(pending, asset)
+                pending.replace(dest)
+            finally:
+                pending.unlink(missing_ok=True)
+
+
+def fit(base, parts=None, *, config=None, output=None, reference_output=None) -> FitResult:
+    """Fit an AssemblySpec, manifest path, or mesh plus iterable of PartSpec objects."""
+    return RigFitPipeline(config).fit(base, parts, output=output, reference_output=reference_output)

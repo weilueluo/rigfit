@@ -258,11 +258,14 @@ class Asset:
     skeleton: Skeleton | None = None
     animations: tuple[Animation, ...] = ()
     culled: bool = False
+    base_mesh_count: int = 1
 
     def __post_init__(self):
         object.__setattr__(self, "meshes", tuple(self.meshes))
         if not self.meshes:
             raise ValueError("an asset needs a mesh")
+        if not 1 <= self.base_mesh_count <= len(self.meshes):
+            raise ValueError("invalid number of base meshes")
         n = len(self.skeleton.names) if self.skeleton else 0
         if any(m.skin is not None and (not n or np.any(m.skin.joints >= n)) for m in self.meshes):
             raise ValueError("mesh references a missing joint")
@@ -350,6 +353,7 @@ class FitConfig:
     culling: object = "C2"
     vision: object = "masks"
     preset: object | None = None
+    codec: object | None = None
     gap_ratio: float = 0.0015
     cull_distance_ratio: float = 0.04
     harmonize_ratio: float = 0.02

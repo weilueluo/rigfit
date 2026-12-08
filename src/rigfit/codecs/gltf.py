@@ -337,12 +337,18 @@ class GltfCodec:
             sk,
             _clips(r, lut, parents, world),
             bool(r.doc["asset"].get("extras", {}).get("rigfit_export_culling")),
+            int(r.doc["asset"].get("extras", {}).get("rigfit_base_mesh_count", 1)),
         )
 
     def write(self, path, asset: Asset) -> None:
         w = Writer()
+        extras = {}
         if asset.culled:
-            w.doc["asset"]["extras"] = {"rigfit_export_culling": True}
+            extras["rigfit_export_culling"] = True
+        if asset.base_mesh_count != 1:
+            extras["rigfit_base_mesh_count"] = asset.base_mesh_count
+        if extras:
+            w.doc["asset"]["extras"] = extras
         _write_rig(w, asset)
         materials = _Materials(w)
         for m in asset.meshes:

@@ -10,7 +10,7 @@ from scipy.spatial import cKDTree
 
 from rigfit.core.bvh import Surface
 from rigfit.core.topology import components, cotangent, edges, graph, unit, vertex_normals, weld
-from rigfit.core.transforms import apply, lbs
+from rigfit.core.transforms import apply, evaluate, lbs
 from rigfit.core.types import SkinResult, SkinWeights
 from rigfit.ports.registry import PluginUnavailable
 
@@ -325,20 +325,21 @@ class W0:
         head, tail = _bones(ctx)
         nearest = _nearest_bone(mesh.vertices, head, tail, ctx.target.chain or range(n))
         fallback = _one_hot(nearest, n)
-        surface = Surface(ctx.body)
+        posed_donor = evaluate(ctx.bind_body, ctx.palette)
+        surface = Surface(posed_donor)
         x = mesh.vertices
         hit = surface.closest(x)
-        tri = ctx.body.faces[hit.faces]
+        tri = posed_donor.faces[hit.faces]
         donor = ctx.bind_body.skin.dense(n) if ctx.bind_body.skin is not None else None
         info = {}
         if self.backend is None:
-            w = donor[cKDTree(ctx.body.vertices).query(x)[1]] if donor is not None else fallback
+            w = donor[cKDTree(posed_donor.vertices).query(x)[1]] if donor is not None else fallback
         elif part.mode in _RIGID:
             joints = _rigid(ctx, part, mesh, placement.instances, head, tail)
             w = _one_hot(joints, n)
             x, info["rigid_clearance"] = _harmonize(ctx, mesh, joints)
             hit = surface.closest(x)
-            tri = ctx.body.faces[hit.faces]
+            tri = posed_donor.faces[hit.faces]
         else:
             w = (
                 np.einsum("ni,nij->nj", hit.barycentric, donor[tri])
@@ -379,7 +380,7 @@ class W0:
             skin,
             ctx.palette,
             ctx.bind_body.vertices[tri],
-            ctx.body.vertices[tri],
+            posed_donor.vertices[tri],
             hit,
             ctx.scale,
         )

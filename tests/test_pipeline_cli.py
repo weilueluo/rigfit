@@ -1,0 +1,115 @@
+import json
+import subprocess
+import sys
+from dataclasses import replace
+
+import pytest
+
+import rigfit
+from rigfit.cli.main import main
+from rigfit.codecs.gltf import GltfCodec
+from rigfit.core.types import ContactReport
+from rigfit.stages.contact import S0
+
+
+@pytest.mark.parametrize(
+    "preset,bone", [("humanoid", "head"), ("quadruped", "spine"), ("generic", None)]
+)
+def test_end_to_end_presets(preset, bone, request, box, tmp_path):
+    base = box() if preset == "generic" else request.getfixturevalue(preset)
+    m = box(size=(0.12, 0.15, 0.13))
+    spec = rigfit.AssemblySpec(base, (rigfit.PartSpec("clip", m, mode="rigid", bone=bone),), preset)
+    out = tmp_path / "fitted.glb"
+    result = rigfit.fit(spec, config=rigfit.FitConfig(sweep_degrees=5.0), output=out)
+    assert result.report.status == "fitted"
+    assert result.report.qa["pose_stress"]["pose_count"] >= (1 if preset == "generic" else 3)
+    decoded = GltfCodec().read(out)
+    assert decoded.meshes[-1].name == "clip"
+    if preset != "generic":
+        assert decoded.skeleton.names == base.skeleton.names
+        assert (decoded.meshes[-1].skin.weights[:, 0] == 255).all()
+
+
+def test_custom_stage_and_ordering(box):
+    calls = []
+
+    class Custom:
+        def solve(self, ctx, part, placement):
+            calls.append((part.name, len(ctx.colliders)))
+            return ContactReport(placement.mesh, 0, 0.0)
+
+    r = rigfit.Registry()
+    r.register("contact_solvers", "S5", Custom())
+    engine = rigfit.RigFitPipeline(registry=r)
+    p = rigfit.PartSpec("a", box(), preplaced=True)
+    q = replace(p, name="b", over=("a",))
+    config = rigfit.FitConfig(contact="S5", qa=False, culling="C0")
+    engine.fit(box(), (q, p), config=config)
+    assert calls == [("a", 1), ("b", 2)]
+    engine.fit(box(), [p], config=replace(config, contact=Custom()))
+    assert calls[-1] == ("a", 1)
+    with pytest.raises(ValueError, match="cycle"):
+        engine.fit(box(), (replace(p, over=("b",)), q), config=config)
+
+
+def test_cli_commands_and_missing_observation(box, tmp_path, capsys):
+    codec = GltfCodec()
+    base, part, out, spec = (
+        tmp_path / f for f in ("base.glb", "part.glb", "fitted.glb", "spec.json")
+    )
+    codec.write(base, rigfit.Asset((box(),)))
+    codec.write(part, rigfit.Asset((box(size=(0.2, 0.2, 0.1)),)))
+    spec.write_text(
+        json.dumps({"base": "base.glb", "parts": [{"name": "plate", "mesh": "part.glb"}]})
+    )
+    args = [
+        "fit",
+        str(spec),
+        "-o",
+        str(out),
+        "--contact",
+        "S0",
+        "--weights",
+        "W0",
+        "--culling",
+        "C1",
+    ]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "fitted"
+    assert main(["inspect", str(out)]) == 0
+    assert len(json.loads(capsys.readouterr().out)["meshes"]) == 2
+    assert main(["qa", str(out)]) == 0
+    assert json.loads(capsys.readouterr().out)["pose_count"] == 1
+    assert main(args + ["--placement", "P1"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "needs_hint"
+    assert main(["plugins", "weight_solvers"]) == 0
+    assert "W2" in json.loads(capsys.readouterr().out)["weight_solvers"]
+    cmd = subprocess.run(
+        [sys.executable, "-m", "rigfit.cli.main", "presets"], capture_output=True, check=True
+    )
+    assert json.loads(cmd.stdout) == ["generic", "humanoid", "quadruped"]
+
+
+def test_fit_protects_reference_and_input_files(box, tmp_path):
+    codec = GltfCodec()
+    path = tmp_path / "source.glb"
+    codec.write(path, rigfit.Asset((box(),)))
+    data = path.read_bytes()
+    plate = rigfit.Mesh(
+        [[-0.7, -0.7, 0.51], [0.7, -0.7, 0.51], [0.7, 0.7, 0.51], [-0.7, 0.7, 0.51]],
+        [[0, 1, 2], [0, 2, 3]],
+    )
+    spec = rigfit.AssemblySpec(path, (rigfit.PartSpec("plate", plate, preplaced=True),))
+    cfg = rigfit.FitConfig(contact=S0(), qa=False)
+    with pytest.raises(ValueError, match="overwrite"):
+        rigfit.fit(spec, config=cfg, output=path)
+    out = tmp_path / "display.glb"
+    result = rigfit.fit(spec, config=cfg, output=out)
+    assert path.read_bytes() == data and result.report.culling["removed_faces"] == 2
+    assert codec.read(out).culled
+    ref = tmp_path / "display.unculled.glb"
+    assert len(codec.read(ref).meshes[0].faces) == 12
+    engine = rigfit.RigFitPipeline()
+    with pytest.raises(ValueError, match="unculled"):
+        engine.qa(out)
+    assert engine.qa(out, reference=ref)["pose_count"] == 1

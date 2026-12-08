@@ -7,7 +7,7 @@ from scipy.spatial.distance import cdist
 
 from rigfit.core.bvh import Surface
 from rigfit.core.predicates import count_crossings
-from rigfit.core.topology import components, edges, face_normals, unit, weld
+from rigfit.core.topology import components, edges, face_normals, join_meshes, unit, weld
 from rigfit.core.transforms import evaluate
 from rigfit.core.types import Mesh
 
@@ -239,15 +239,23 @@ def _pose_flips(mesh, current, palette):
 
 def pose_stress(layers, palettes, *, raw_seams=None):
     """Audit supplied LBS samples only. This does not certify continuous motion."""
+    groups = {k: (m,) if isinstance(m, Mesh) else tuple(m) for k, m in layers.items()}
+
+    def geometry(meshes):
+        return join_meshes([Mesh(m.vertices, m.faces) for m in meshes])
+
+    raw = {k: geometry(ms) for k, ms in groups.items()}
+    raw.update(raw_seams or {})
     rows = []
     for i, palette in enumerate(palettes):
-        posed = {k: evaluate(m, palette) for k, m in layers.items()}
+        blocks = {k: [evaluate(m, palette) for m in ms] for k, ms in groups.items()}
+        posed = {k: geometry(ms) for k, ms in blocks.items()}
         row = layer_stack(posed)
         row["sample"] = i
-        row["inverted_faces"] = sum(_pose_flips(m, posed[k], palette) for k, m in layers.items())
-        row["max_seam_tear_mm"] = max(
-            seam_tear((raw_seams or {}).get(k, m), posed[k]) for k, m in layers.items()
+        row["inverted_faces"] = sum(
+            _pose_flips(m, p, palette) for k, ms in groups.items() for m, p in zip(ms, blocks[k])
         )
+        row["max_seam_tear_mm"] = max(seam_tear(raw[k], posed[k]) for k in groups)
         rows.append(row)
     return {
         "poses": rows,
