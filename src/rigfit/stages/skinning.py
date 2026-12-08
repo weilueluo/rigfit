@@ -1,6 +1,6 @@
 """Transfer source joint indices and bind the fitted mesh with its exported weights."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import sparse
@@ -9,10 +9,13 @@ from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
 
 from rigfit.core.bvh import Surface
-from rigfit.core.topology import components, cotangent, edges, graph, unit, vertex_normals, weld
+from rigfit.core.predicates import count_crossings
+from rigfit.core.topology import components, cotangent, graph, unit, vertex_normals, weld
 from rigfit.core.transforms import apply, evaluate, lbs
 from rigfit.core.types import Mesh, SkinResult, SkinWeights
 from rigfit.ports.registry import PluginUnavailable
+
+from ._symmetry import Sagittal
 
 __all__ = ["W0", "W2", "W3", "bind_unpose", "quantize"]
 
@@ -152,6 +155,99 @@ def _joint_distances(sk):
     return shortest_path(g, directed=False, unweighted=True)
 
 
+def _branch_pool(ctx, head, tail, pool):
+    side = unit(np.cross(ctx.up, ctx.forward))
+    parents = ctx.skeleton.parents
+    origin = head[parents < 0].mean(0)
+    # Girdle siblings may have exactly coincident heads on the spine. Their
+    # outgoing segments, not their names or order, distinguish those branches.
+    boundary = 0.035 * ctx.scale
+    offset = abs((head - origin) @ side)
+    lateral = offset > boundary
+    for j in np.flatnonzero(~lateral & (abs((tail - origin) @ side) > boundary)):
+        children = parents == j
+        lateral[j] = children.any() and (offset[children] > boundary).all()
+    allowed = set(pool)
+    frontier = set(pool)
+    for _ in range(2):
+        reached = set()
+        for j in sorted(frontier):
+            if parents[j] >= 0:
+                reached.add(parents[j])
+            if not lateral[j]:
+                reached.update(
+                    np.flatnonzero((parents == j) & ((j in pool) | (offset <= boundary)))
+                )
+        frontier = reached - allowed
+        allowed.update(reached)
+    return np.isin(np.arange(len(head)), sorted(allowed))
+
+
+def _restrict_donor(x, posed, donor, hit, tri, w, allowed):
+    w[:, ~allowed] = 0
+    weak = w.sum(1) < 0.25
+    if not weak.any() or donor is None:
+        return
+    # Accumulate by corner (rather than allocating a dense faces x 3 x joints tensor).
+    face_weights = sum(donor[posed.faces[:, i]] for i in range(3))
+    ids = np.flatnonzero(allowed[face_weights.argmax(1)])
+    if not len(ids):
+        return
+    sub = Surface(Mesh(posed.vertices, posed.faces[ids]))
+    local = sub.closest(x[weak])
+    hit.faces[weak] = ids[local.faces]
+    tri[weak] = posed.faces[hit.faces[weak]]
+    hit.points[weak], hit.barycentric[weak], hit.normals[weak] = (
+        local.points,
+        local.barycentric,
+        local.normals,
+    )
+    w[weak] = np.maximum(0, np.einsum("ni,nij->nj", local.barycentric, donor[tri[weak]]))
+    w[:, ~allowed] = 0
+
+
+def _bilateral_weights(ctx, mesh, head, tail, allowed, w):
+    """Average corresponding *fields*, not vertex totals on uneven tessellations."""
+    plane = Sagittal(ctx)
+    if not plane.centered(mesh):
+        return w
+    root = head[ctx.skeleton.parents < 0].mean(0)
+
+    def mirror(p):
+        return (p - root) @ plane.reflection + root
+
+    err = np.maximum(
+        np.linalg.norm(mirror(head)[:, None] - head, axis=2),
+        np.linalg.norm(mirror(tail)[:, None] - tail, axis=2),
+    )
+    # Keep the correspondence inside the same generation, even for coincident joint heads.
+    dist = _joint_distances(ctx.skeleton)
+    generation = dist[:, ctx.skeleton.parents < 0].min(1)
+    err[generation[:, None] != generation] = np.inf
+    pair = err.argmin(1)
+    ids = np.flatnonzero(allowed)
+    parents = ctx.skeleton.parents
+    same_branch = (parents[ids] < 0) | (parents[pair[ids]] == pair[np.maximum(0, parents[ids])])
+    if (
+        not np.array_equal(pair[pair[ids]], ids)
+        or not allowed[pair[ids]].all()
+        or not same_branch.all()
+        or err[ids, pair[ids]].max() > 0.035 * ctx.scale
+    ):
+        return w
+    v = mesh.vertices
+    center = plane.pivot(mesh)
+    q = (v - center) @ plane.reflection + center
+    hit = Surface(mesh).closest(q)
+    near = np.linalg.norm(q - hit.points, axis=1) < 0.025 * mesh.extent
+    locked = np.asarray(mesh.attributes.get("_HANG", np.zeros(len(v)))).reshape(-1) >= 1
+    use = near & ~locked
+    tri = mesh.faces[hit.faces[use]]
+    reflected = np.einsum("ni,nij->nj", hit.barycentric[use], w[:, pair[ids]][tri])
+    w[np.ix_(use, ids)] = 0.5 * (w[np.ix_(use, ids)] + np.maximum(0, reflected))
+    return w
+
+
 def _solve(a, b, backend):
     a = a.tocsc()
     a.sum_duplicates()
@@ -252,78 +348,153 @@ def _rigid(ctx, part, m, instances, head, tail):
     return _nearest_bone(centers, head, tail, pool)[labels]
 
 
-def _harmonize(ctx, mesh, joints):
-    """Search one bounded translation per locked joint against all sampled lower layers."""
-    budget = ctx.scale * ctx.config.harmonize_ratio
+@dataclass
+class _PosePatch:
+    points: np.ndarray
+    rotation: np.ndarray
+    surfaces: tuple
+
+    def depth(self, shift):
+        points = self.points + self.rotation @ shift
+        worst = 0.0
+        for surface in self.surfaces:
+            lo, hi = surface.bounds
+            near = ((points >= lo) & (points <= hi)).all(1)
+            if near.any():
+                worst = max(worst, -surface.signed_distance(points[near]).min())
+        return worst
+
+    def attached(self, mesh, delta, gap, tol):
+        shift = self.rotation @ delta
+        if self.depth(delta) > self.depth(np.zeros(3)) + tol:
+            return False
+        original = mesh.with_vertices(self.points[: len(mesh.vertices)])
+        trial = original.with_vertices(original.vertices + shift)
+        if sum(count_crossings(trial, s.mesh) for s in self.surfaces) > sum(
+            count_crossings(original, s.mesh) for s in self.surfaces
+        ):
+            return False
+        for s in self.surfaces:
+            ds = np.linalg.norm(self.points - s.closest(self.points).points, axis=1)
+            near = ds <= 2 * gap + tol
+            if near.any():
+                q = self.points[near] + shift
+                if np.median(np.linalg.norm(q - s.closest(q).points, axis=1) - ds[near]) > tol:
+                    return False
+        return True
+
+
+def _harmonize(ctx, mesh, joints, grounded=False):
+    """Relieve pose-induced excess only, preserving the seated fitting-pose attachment."""
+    budget = min(ctx.scale * min(ctx.config.harmonize_ratio, 0.004), 0.006)
     if not ctx.poses or not budget:
         return mesh.vertices, {}
     out, changes = mesh.vertices.copy(), {}
-    stacks = [(ctx.palette, tuple(Surface(m) for m in ctx.colliders))]
-    stacks.extend(
-        (p, tuple(Surface(m) for m in colliders))
-        for p, colliders in zip(ctx.poses, ctx.posed_colliders)
-    )
+    fit_stack = (ctx.palette, tuple(Surface(m) for m in ctx.colliders))
+    rest_palette = ctx.skeleton.palette()
+    stacks, reference = [], fit_stack
+    for palette, colliders in zip(ctx.poses, ctx.posed_colliders):
+        if np.array_equal(palette, ctx.palette):
+            continue
+        stack = palette, tuple(Surface(m) for m in colliders)
+        if np.array_equal(palette, rest_palette):
+            reference = stack
+        else:
+            stacks.append(stack)
+    if reference is not fit_stack:
+        stacks.append(fit_stack)
+    if not stacks:
+        return mesh.vertices, {}
+    plane = Sagittal(ctx)
+    meshes, subsets, bones, samples = [], [], [], []
     for j in np.unique(joints):
         ids = np.flatnonzero(joints == j)
         f = mesh.faces[np.all(joints[mesh.faces] == j, axis=1)]
         if not len(f):
             continue
         f = np.searchsorted(ids, f)
-        e = edges(f)
         x = out[ids]
-        local = Surface(Mesh(x, f))
-        samples = []
-        for palette, stack in stacks:
+        meshes.append(Mesh(x, f))
+        subsets.append(ids)
+        bones.append(j)
+        p = np.vstack((x, x[f[np.linspace(0, len(f) - 1, min(len(f), 1024), dtype=int)]].mean(1)))
+
+        def at(stack):
+            palette, surfaces = stack
+            if palette is ctx.palette:
+                return _PosePatch(p, np.eye(3), surfaces)
             mat = palette[j] @ np.linalg.pinv(ctx.palette[j])
-            layers = []
-            for s in stack:
-                reverse = np.empty((0, 2, 3))
-                if np.linalg.matrix_rank(mat[:3, :3]) == 3:
-                    vertices = apply(np.linalg.inv(mat), s.mesh.vertices)
-                    seg = vertices[edges(s.mesh.faces)]
-                    intersects = (
-                        (seg.min(1) <= x.max(0) + budget) & (seg.max(1) >= x.min(0) - budget)
-                    ).all(1)
-                    reverse = seg[intersects & np.any(seg[:, 1] != seg[:, 0], axis=1)]
-                layers.append((s, reverse))
-            samples.append((apply(mat, x), mat[:3, :3], layers))
+            return _PosePatch(apply(mat, p), mat[:3, :3], surfaces)
+
+        anchors = [at(reference)]
+        if reference is not fit_stack:
+            anchors.append(_PosePatch(p, np.eye(3), fit_stack[1]))
+        samples.append((anchors, [at(stack) for stack in stacks]))
+
+    tol = max(1e-6, 0.25 * ctx.config.gap_ratio) * ctx.scale
+    head, tail = _bones(ctx)
+    sites = (head + tail) / 2
+    offset = sites @ plane.side - plane.mid
+    for group in plane.groups(meshes):
+        j = bones[group[0]]
+        if len(group) == 1 and abs(offset[j]) > 0.035 * ctx.scale:
+            other = sites[j] - 2 * offset[j] * plane.side
+            if np.any(
+                (offset * offset[j] < 0)
+                & (np.linalg.norm(sites - other, axis=1) < 0.035 * ctx.scale)
+            ):
+                # Its bilateral attachment exists, but is not in this call's
+                # pose audit. Preserve S5 rather than independently shifting it.
+                continue
+        mats = (np.eye(3), plane.reflection)
+        zero = np.zeros(3)
+        rest_pen = [samples[i][0][0].depth(zero) for i in group]
 
         def loss(shift):
-            worst = 0.0
-            for xyz, r, stack in samples:
-                v = xyz + shift @ r.T
-                d = v[e[:, 1]] - v[e[:, 0]]
-                valid = d.any(1)
-                for s, reverse in stack:
-                    if np.any(v.min(0) > s.mesh.vertices.max(0)) or np.any(
-                        v.max(0) < s.mesh.vertices.min(0)
-                    ):
-                        continue
-                    pen = np.maximum(-s.signed_distance(v), 0).max(initial=0) / ctx.scale
-                    hits = s.rays(v[e[valid, 0]], d[valid]) <= 1
-                    back = local.rays(reverse[:, 0] - shift, reverse[:, 1] - reverse[:, 0]) <= 1
-                    worst = max(worst, pen + (hits.sum() + back.sum()) / max(1, len(e) + len(back)))
-            return worst
+            return max(
+                max(patch.depth(mat @ shift) for patch in samples[i][1]) - pen
+                for i, mat, pen in zip(group, mats, rest_pen)
+            )
 
-        best = np.zeros(3)
-        initial = value = loss(best)
-        if initial == 0:
+        initial = value = loss(zero)
+        if initial <= tol:
             continue
+        best = zero
+        dirs = [ctx.forward] if grounded else [ctx.forward, ctx.up]
+        if len(group) > 1 or not plane.centered(meshes[group[0]]):
+            off = meshes[group[0]].vertices.mean(0) @ plane.side - plane.mid
+            dirs.append(plane.side if off >= 0 else -plane.side)
         for step in (0.65, 0.32, 0.15):
             origin = best
-            for dr in np.vstack((np.eye(3), -np.eye(3))):
+            for dr in np.vstack((dirs, -np.array(dirs))):
                 trial = origin + dr * budget * step
                 if np.linalg.norm(trial) > budget:
                     continue
                 score = loss(trial)
                 if score < value:
                     best, value = trial, score
-        out[ids] += best
-        changes[ctx.skeleton.names[j]] = {
-            "shift_m": best.tolist(),
-            "before": float(initial),
-            "after": float(value),
-        }
+        if value >= 0.9 * initial:
+            continue
+        value = max(
+            max(patch.depth(mat @ best) for patch in samples[i][1])
+            - samples[i][0][0].depth(mat @ best)
+            for i, mat in zip(group, mats)
+        )
+        if value >= 0.9 * initial:
+            continue
+        if all(
+            anchor.attached(meshes[i], mat @ best, ctx.scale * ctx.config.gap_ratio, tol)
+            for i, mat in zip(group, mats)
+            for anchor in samples[i][0]
+        ):
+            for i, mat in zip(group, mats):
+                shift = mat @ best
+                out[subsets[i]] += shift
+                changes[ctx.skeleton.names[bones[i]]] = {
+                    "shift_m": shift.tolist(),
+                    "before": float(initial),
+                    "after": float(value),
+                }
     return out, changes
 
 
@@ -354,7 +525,9 @@ class W0:
                 joints = _rigid(ctx, part, mesh, placement.instances, head, tail)
             w = _one_hot(joints, n)
             if part.mode not in ("hinge", "socket"):
-                x, info["rigid_clearance"] = _harmonize(ctx, mesh, joints)
+                x, info["rigid_clearance"] = _harmonize(
+                    ctx, mesh, joints, part.mode == "single_boot" and not part.preplaced
+                )
             hit = surface.closest(x)
             tri = posed_donor.faces[hit.faces]
         else:
@@ -375,8 +548,13 @@ class W0:
                 w = np.zeros_like(w)
                 w[:, a], w[:, b] = 1 - u, u
             else:
-                distances = _joint_distances(ctx.skeleton)
-                w[distances[nearest] > (2 if pool else 3)] = 0
+                isolate = pool and part.mode not in ("sleeved", "tube", "tube_ik", "chain")
+                if isolate:
+                    allowed = _branch_pool(ctx, head, tail, pool)
+                    _restrict_donor(x, posed_donor, donor, hit, tri, w, allowed)
+                else:
+                    distances = _joint_distances(ctx.skeleton)
+                    w[distances[nearest] > (2 if pool else 3)] = 0
                 bad = w.sum(1) < 1e-12
                 w[bad] = fallback[bad]
                 w /= w.sum(1, keepdims=True)
@@ -395,20 +573,33 @@ class W0:
                         np.linalg.norm(x - hit.points, axis=1) / ctx.scale,
                         hit.normals,
                         hang >= 1,
-                        fallback,
+                        w if isolate else fallback,
                         self.backend,
                     )
+                if isolate and len(pool) > 1:
+                    w = _bilateral_weights(ctx, placement.mesh, head, tail, allowed, w)
                 w[walls[:, 1]] = w[walls[:, 0]]
         skin = quantize(w, ctx.config.influences)
-        y = bind_unpose(
-            x,
-            skin,
-            ctx.palette,
-            ctx.bind_body.vertices[tri],
-            posed_donor.vertices[tri],
-            hit,
-            ctx.scale,
-        )
+        y = None
+        if self.backend is not None and part.mode in _RIGID:
+            ids = np.unique(joints)
+            if np.all(np.linalg.svd(ctx.palette[ids, :3, :3], compute_uv=False)[:, -1] >= 0.002):
+                # A locked joint has an exact inverse. Blending its offsets with
+                # unrelated donor triangles would shear a seated rigid plate.
+                y = np.empty_like(x)
+                for j in ids:
+                    sel = joints == j
+                    y[sel] = apply(np.linalg.inv(ctx.palette[j]), x[sel])
+        if y is None:
+            y = bind_unpose(
+                x,
+                skin,
+                ctx.palette,
+                ctx.bind_body.vertices[tri],
+                posed_donor.vertices[tri],
+                hit,
+                ctx.scale,
+            )
         if np.array_equal(y, mesh.vertices) or np.allclose(
             y, mesh.vertices, rtol=0, atol=ctx.scale * 1e-14
         ):

@@ -166,6 +166,8 @@ class S2(_Obstacles):
 class S5:
     """Lazy facade; selecting another contact solver does not load S5."""
 
+    yields_under_shell = True
+
     def solve(self, context, part, placement):
         from .contact_s5 import S5 as Solver
 

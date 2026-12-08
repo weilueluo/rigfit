@@ -21,6 +21,11 @@ def _arch(angle):
     return Mesh(v, np.vstack((np.c_[i, j, j + len(a)], np.c_[i, j + len(a), i + len(a)])))
 
 
+def _tube(arc, radius):
+    m = _arch(arc)
+    return m.with_vertices(m.vertices[:, [0, 2, 1]] * [2 * radius, -2 * radius, 1])
+
+
 def test_cardinal_calibration_and_concept_roi(context, box):
     body = box(size=(2, 1, 3))
     p = PartSpec("part", body)
@@ -161,6 +166,271 @@ def test_arch_is_supported_by_its_ceiling_not_its_flaps():
     assert center[2] + h == pytest.approx(0.5, abs=0.012)
 
 
+@pytest.mark.parametrize("rotation_vector,hint", [([np.pi / 2, 0, 0], False), ([0.8, 1, 0], True)])
+def test_arch_already_upright_in_assembly_frame(context, box, rotation_vector, hint):
+    r = so3_exp(rotation_vector)
+    up, fwd = r[:, 2], -r[:, 1]
+    raw = _arch(np.pi)
+    raw = Mesh(raw.vertices @ r.T, raw.faces[:, ::-1])
+    body = box(size=(0.7, 1.2, 0.6))
+    body = body.with_vertices(body.vertices @ r.T)
+    p = PartSpec("part", raw, enclose=False, source_forward=fwd if hint else None)
+    ctx = replace(
+        context(body, p), up=up, forward=fwd, target=Target(np.zeros(3), body.vertices, fwd)
+    )
+    out = P0().place(ctx, p, raw, VisionResult(()))
+    np.testing.assert_allclose(unit(out.transform[:3, :3] @ up), up, atol=1e-12)
+    if hint:
+        np.testing.assert_allclose(unit(out.transform[:3, :3] @ fwd), fwd, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "width,body_width,expected",
+    [(0.72, 0.3, "region"), (0.72, 0.82, "floor"), (0.92, 0.3, "width")],
+)
+def test_only_wide_enclosed_cloth_hangs_from_the_target_width(
+    context, box, width, body_width, expected
+):
+    raw = _arch(2 * np.pi)
+    raw = raw.with_vertices(raw.vertices[:, [0, 2, 1]] * [width, -0.78, 1 / 1.2])
+    p = PartSpec("part", raw, mode="drape", enclose=True, source_forward=(0, -1, 0))
+    ctx = context(box(size=(body_width, 0.34, 0.5)), p)
+    pts = box(size=(0.84, 0.4, 0.52)).vertices
+    ctx = replace(ctx, target=Target(np.zeros(3), pts, ctx.up))
+    out = P0().place(ctx, p, raw, VisionResult(()))
+    floor = out.diagnostics["minimum_scale"]
+    assert floor > 0
+    scale = np.cbrt(np.linalg.det(out.transform[:3, :3]))
+    assert scale == pytest.approx(
+        {"region": 0.75 * 0.84, "floor": floor, "width": 0.84 / np.ptp(raw.vertices[:, 0])}[
+            expected
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "angle,inner_radius,body_at_ring,expected_diameter",
+    [
+        (2 * np.pi, 0.28, True, 0.64),
+        (np.pi, 0.28, True, 0.49),
+        (2 * np.pi, 0.28, False, 0.64),
+        (2 * np.pi, 0.22, True, 0.44),  # Thick wall: only the inner hit is within probe reach.
+    ],
+)
+def test_enclosure_sizes_against_outermost_local_material_on_each_side(
+    context, cylinder, angle, inner_radius, body_at_ring, expected_diameter
+):
+    raw = _tube(2 * np.pi, 0.5)
+    part = PartSpec("shell", raw, mode="rigid", source_forward=(0, -1, 0))
+    body = cylinder(0.17, 0.55, n=64)
+    points = body.vertices
+    if not body_at_ring:
+        body = body.with_vertices(body.vertices + [0, 0, 1.4])
+        points = np.array([[0, 0, -0.275], [0, 0, 0.275]])
+    ctx = context(body, part)
+    ctx = replace(ctx, target=Target(np.zeros(3), points, ctx.up))
+    layer = join_meshes((_tube(angle, inner_radius), _tube(angle, 0.32)), "lining")
+    remote = _tube(2 * np.pi, 1.0)
+    above = _tube(2 * np.pi, 0.62)
+    prior = join_meshes((remote, layer, above.with_vertices(above.vertices + ctx.up * 1.4)))
+    result = P0().place(replace(ctx, colliders=(ctx.body, prior)), part, raw, VisionResult(()))
+    gap = ctx.scale * ctx.config.gap_ratio
+    assert result.diagnostics["minimum_scale"] == pytest.approx(
+        expected_diameter + 2 * gap, abs=0.004
+    )
+
+
+def test_cavity_ignores_a_protruding_sleeve_beyond_a_double_wall(context, cylinder, box):
+    from rigfit.core.bvh import Surface
+    from rigfit.stages._placement_geometry import _cavity
+
+    raw = _tube(2 * np.pi, 0.5)
+    part = PartSpec("shell", raw, mode="rigid")
+    body = cylinder(0.17, 0.55)
+    ctx = context(body, part)
+    center = np.zeros(3)
+    ctx = replace(ctx, target=Target(center, body.vertices, ctx.up))
+    # The cuff is inside the local radius, but separated from the torso's outer wall.
+    cuff = box((0.44, 0, 0), (0.10, 0.54, 0.24))
+    prior = join_meshes((_tube(2 * np.pi, 0.23), _tube(2 * np.pi, 0.27), cuff))
+    enclosed, floor, _ = _cavity(
+        ctx, part, Surface(raw), Surface(body), center, np.eye(3), center, (Surface(prior),)
+    )
+    assert enclosed
+    assert floor == pytest.approx(0.54 + 2 * ctx.scale * ctx.config.gap_ratio, abs=0.004)
+
+
+def test_axial_cap_requires_an_upper_terminal_column_and_bounds_the_rim(context, box):
+    from rigfit import Asset, Skeleton
+    from rigfit.stages._placement_geometry import upper_axial_cap
+
+    parents = [-1, 0, 1, 1, 2, 3, 5]
+    local = np.repeat(np.eye(4)[None], len(parents), axis=0)
+    local[:, :3, 3] = [
+        [0, 0, -0.3],
+        [0, 0, 0.3],
+        [0, 0, 0.24],
+        [0, 0, 0.12],
+        [0, 0.03, 0.13],
+        [0, 0, 0.1],
+        [0.3, 0, 0],
+    ]
+    names = tuple(map(str, range(len(parents))))
+    # Pinning the rim requires the pivot to descend below the sampled body's lower edge.
+    body = box((0, 0, 0.3), (0.54, 0.5, 0.95))
+    sk = Skeleton(names, parents, local)
+    raw = _arch(2 * np.pi)
+    raw = raw.with_vertices(raw.vertices[:, [0, 2, 1]] * [0.56, -0.54, 0.7])
+    p = PartSpec("part", raw, mode="rigid", bones=names[:2], source_forward=(0, -1, 0))
+    ctx = context(Asset((body,), sk), p)
+    ctx = replace(ctx, target=replace(ctx.target, points=body.vertices, axis=ctx.up))
+    cap = upper_axial_cap(ctx)
+    assert cap == pytest.approx(0.24)
+    out = P0().place(ctx, p, raw, VisionResult(()))
+    assert out.diagnostics["minimum_scale"] > 0
+    assert np.quantile(out.mesh.vertices @ ctx.up, 0.98) == pytest.approx(cap)
+    for t in (replace(ctx.target, chain=(0,)), replace(ctx.target, axis=ctx.forward)):
+        assert upper_axial_cap(replace(ctx, target=t)) is None
+
+
+def test_offset_joint_must_return_to_the_axial_column_not_continue_outward(context, box):
+    from rigfit import Asset, Skeleton
+    from rigfit.stages._placement_geometry import upper_axial_cap
+
+    p = PartSpec("part", box(), bone="a")
+    local = np.repeat(np.eye(4)[None], 3, axis=0)
+    local[1, :3, 3] = [0, 0.12, 0.2]
+    for forward, expected in ((-0.06, 0.2), (0.03, None)):
+        local[2, :3, 3] = [0, forward, 0.2]
+        ctx = context(Asset((box(),), Skeleton(("a", "b", "c"), [-1, 0, 1], local)), p)
+        assert upper_axial_cap(ctx) == expected
+
+
+def test_sparse_surround_is_a_cavity_but_not_a_unilateral_sheet(context, box):
+    from rigfit.core.bvh import Surface
+    from rigfit.stages._placement_geometry import _cavity
+
+    strips = []
+    for angle in np.arange(4) * np.pi / 2 + np.pi / 4:
+        a = angle + np.array([-0.25, 0.25])
+        xy = np.c_[0.52 * np.cos(a), 0.44 * np.sin(a)]
+        v = np.vstack([np.c_[xy, np.full(2, z)] for z in (-0.55, 0.55)])
+        strips.append(Mesh(v, [[0, 3, 1], [0, 2, 3]]))
+    body = box(size=(0.8, 0.7, 1.15))
+    cage = join_meshes(strips)
+    p = PartSpec("shell", cage, mode="rigid")
+    ctx = context(body, p)
+    for mesh, expected in ((cage, True), (join_meshes(strips[:2]), False), (strips[0], False)):
+        enclosed, scale, _ = _cavity(
+            ctx, p, Surface(mesh), Surface(body), np.zeros(3), np.eye(3), np.zeros(3)
+        )
+        assert enclosed == expected and (scale > 0) == expected
+    placed = P0().place(ctx, p, cage, VisionResult(()))
+    assert unit(placed.transform[:3, 2]) @ ctx.up > 0.99
+    staggered = []
+    for i, strip in enumerate(strips):
+        v = strip.vertices.copy()
+        v[:, :2] += 0.75 * (v[:, :2] - v[:, :2].mean(0))
+        v[:, 2] = 0.5 * v[:, 2] + (-1) ** i * 0.275
+        staggered.append(strip.with_vertices(v))
+    assert _cavity(
+        ctx, p, Surface(join_meshes(staggered)), Surface(body), np.zeros(3), np.eye(3), np.zeros(3)
+    )[0]
+    nested = []
+    for i, strip in enumerate(staggered):
+        v = strip.vertices.copy()
+        v[:, 2] = strips[i].vertices[:, 2] if i % 2 else 0.055 + 0.05 * strips[i].vertices[:, 2]
+        nested.append(strip.with_vertices(v))
+    assert not _cavity(
+        ctx, p, Surface(join_meshes(nested)), Surface(body), np.zeros(3), np.eye(3), np.zeros(3)
+    )[0]
+
+
+def test_accidental_transverse_cavity_cannot_override_clear_symmetry(context, box, monkeypatch):
+    from rigfit.stages import _placement_geometry as geometry
+
+    mesh = join_meshes((box(size=(0.21, 0.2, 0.6)), box((0.23, 0, 0.2), (0.17, 0.3, 0.11))))
+    part = PartSpec("part", mesh, mode="rigid", anchor=(0, 0, 0))
+    ctx = context(box(), part)
+
+    def transverse(ctx, part, surface, body, pivot, rotation, center, prior_surfaces, region):
+        return abs((rotation.T @ ctx.up)[1]) > 0.99, 0.0, 0.0
+
+    monkeypatch.setattr(geometry, "_cavity", transverse)
+    mat, _, _ = geometry.prior(ctx, part, mesh)
+    assert unit(mat[:3, 2]) @ ctx.up > 0.99
+
+
+def test_boot_uses_distal_floor_and_upper_shaft_not_proximal_head(context, humanoid, box):
+    from rigfit.stages.contact_s5 import S5
+
+    raw = join_meshes((box(size=(0.2, 0.2, 0.75)), box((0, -0.25, -0.29), (0.25, 0.60, 0.18))))
+    p = PartSpec("one", raw, mode="single_boot", bone="LeftFoot")
+    ctx = context(humanoid, p)
+    pts = raw.vertices * 0.75 + [0.2, 0.1, 0.29]
+    ctx = replace(ctx, target=replace(ctx.target, points=pts, center=np.array([0.2, 0.1, 0.58])))
+    res = P0().place(ctx, p, raw, VisionResult(()))
+    v = res.mesh.vertices[: len(raw.vertices)]
+    floor = np.quantile(pts @ ctx.up, 0.005) - 0.5 * ctx.scale * ctx.config.gap_ratio
+    assert np.quantile(v @ ctx.up, 0.005) == pytest.approx(floor)
+    solved = S5().solve(ctx, p, res).mesh
+    assert np.quantile(solved.vertices[: len(v)] @ ctx.up, 0.005) == pytest.approx(floor)
+    np.testing.assert_allclose(
+        v[v[:, 2] > v[:, 2].max() - 0.05, :2].mean(0), [0.2, 0.1], atol=0.005
+    )
+
+
+def test_seated_plate_prefers_side_without_a_lower_layer(context, humanoid, box):
+    body = box(size=(0.8, 0.5, 0.9))
+    m = box(size=(0.5, 0.04, 0.6))
+    p = PartSpec("plate", m, mode="rigid", bone="Spine", enclose=False, over=("lower",))
+    ctx = context(humanoid, p)
+    ctx = replace(
+        ctx,
+        body=body,
+        target=replace(ctx.target, axis=ctx.up, center=np.zeros(3), points=body.vertices),
+    )
+    for s in (-1, 1):
+        lining = box((0, s * 0.285, 0), (0.8, 0.055, 0.9), "lower")
+        res = P0().place(replace(ctx, colliders=(body, lining)), p, m, VisionResult(()))
+        assert res.mesh.vertices.mean(0)[1] * s < -0.25
+
+
+def test_single_visible_side_flips_the_seat_not_just_its_rotation(context, humanoid, box):
+    from rigfit.core.bvh import Surface
+    from rigfit.stages.placement import _concept_pose
+
+    m = box(size=(0.22, 0.04, 0.24))
+    body = box(size=(0.5, 0.4, 0.5))
+    part = PartSpec("seat", m, mode="rigid", bone="Spine", anchor=(0, 0, 0), enclose=False)
+    ctx = context(humanoid, part)
+    ctx = replace(
+        ctx,
+        body=body,
+        colliders=(body,),
+        target=replace(ctx.target, center=np.zeros(3), points=body.vertices, axis=ctx.up),
+    )
+    from rigfit.stages._placement_geometry import _region
+
+    _, center, _ = _region(ctx, part)
+    prior = np.eye(4)
+    prior[:3, 3] = center - 0.23 * ctx.forward
+    placed = transform_mesh(m, prior)
+    offset = 0.025 * np.cross(ctx.up, ctx.forward)
+    desired = placed.with_vertices(placed.vertices + 0.46 * ctx.forward + offset)
+    ray = -ctx.forward
+    rows = np.stack((unit(np.cross(ray, ctx.up)), -ctx.up))
+    mat = np.column_stack((128 * rows, 31.5 - 128 * rows @ center))
+    yy, xx = np.indices((64, 64))
+    origins = center + np.column_stack((xx.ravel() - 31.5, yy.ravel() - 31.5)) @ rows / 128 - ray
+    mask = np.isfinite(Surface(desired).rays(origins, ray)).reshape(64, 64)
+    view = View("front", projection=mat, direction=ray, mask=mask, visible_only=True)
+    result, info = _concept_pose(ctx, part, (placed, (), None), prior, np.zeros(3), [view], 0)
+    assert abs(info["yaw_degrees"]) == 180 and info["registration"] == "refined"
+    assert (result[:3, 3] - center) @ ctx.forward == pytest.approx(0.23)
+    assert np.asarray(info["translation_m"]) @ ray == pytest.approx(0)
+
+
 def test_hanging_attachment_uses_joint_ceiling_not_upper_skin(context, humanoid, box):
     raw = box(size=(0.55, 0.04, 1.1))
     part = PartSpec(
@@ -172,6 +442,71 @@ def test_hanging_attachment_uses_joint_ceiling_not_upper_skin(context, humanoid,
     ctx = replace(ctx, target=replace(ctx.target, points=points))
     result = P0().place(ctx, part, raw, VisionResult(()))
     assert np.quantile(result.mesh.vertices @ ctx.up, 0.92) == pytest.approx(ceiling)
+
+
+def test_hanging_rim_is_aligned_at_the_scale_used_to_score_each_seat(
+    context, humanoid, box, monkeypatch
+):
+    from rigfit.stages import _placement_geometry as geometry
+
+    raw = box(size=(0.45, 0.06, 1.2))
+    p = PartSpec(
+        "panel",
+        raw,
+        mode="drape",
+        bone="Spine",
+        source_forward=(0, -1, 0),
+        enclose=False,
+        over=("inner",),
+    )
+    ctx = context(humanoid, p)
+    inner = box((0, 0.2, 1), (0.66, 0.05, 0.18), "inner")
+    pts = box((0, 0, 1), (0.66, 0.23, 0.25)).vertices
+    ctx = replace(ctx, target=replace(ctx.target, points=pts), colliders=(ctx.body, inner))
+    seat_rims, layer_rims = [], []
+    monkeypatch.setattr(geometry, "_arch_scale", lambda *args: (1.3 * args[-2], 0.5))
+    closest = geometry.Surface.closest
+
+    def observe(surface, q):
+        if surface.mesh is ctx.body:
+            seat_rims.append(np.quantile(q @ ctx.up, 0.95))
+        return closest(surface, q)
+
+    def layer_score(lower, q, *args):
+        layer_rims.append(np.quantile(q @ ctx.up, 0.92))
+        return 0
+
+    monkeypatch.setattr(geometry.Surface, "closest", observe)
+    monkeypatch.setattr(geometry, "_layer_cost", layer_score)
+    P0().place(ctx, p, raw, VisionResult(()))
+    assert np.count_nonzero(np.isclose(seat_rims, np.quantile(pts @ ctx.up, 0.97))) >= 2
+    assert len(layer_rims) == 2
+    np.testing.assert_allclose(layer_rims, humanoid.skeleton.globals()[1, 2, 3])
+
+
+def test_open_chain_follows_the_surface_of_a_taper_not_the_joint_centerline(context, box):
+    from rigfit import Asset, Skeleton
+
+    body = box(size=(0.3, 1.4, 0.3))
+    v = body.vertices.copy()
+    v[:, 2] *= 1 + 0.7 * v[:, 1]
+    body = body.with_vertices(v)
+    local = np.repeat(np.eye(4)[None], 3, axis=0)
+    local[:, 1, 3] = [0.5, -0.5, -0.5]
+    sk = Skeleton(("a", "b", "c"), [-1, 0, 1], local)
+    raw = join_meshes(box((0, y, 0), (0.15, 0.2, 0.02)) for y in (-0.4, 0.4))
+    p = PartSpec(
+        "strip", raw, mode="chain", bone_chain=("a", "b"), source_forward=(0, -1, 0), enclose=False
+    )
+    ctx = context(Asset((body,), sk), p)
+    ctx = replace(ctx, target=replace(ctx.target, points=body.vertices))
+    x = P0().place(ctx, p, raw, VisionResult(())).mesh.vertices
+    z = 0.15 * (1 + 0.7 * x[:, 1])
+    underside = raw.vertices[:, 2] == raw.vertices[:, 2].min()
+    np.testing.assert_allclose(
+        x[underside, 2], z[underside] + ctx.scale * ctx.config.gap_ratio, atol=1e-7
+    )
+    assert np.all(x[~underside, 2] > z[~underside])
 
 
 def test_long_enclosure_stays_coaxial_and_collar_remains_at_attachment(context, box):

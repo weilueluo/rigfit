@@ -168,6 +168,7 @@ def _candidates(v, e, w, f):
     except ImportError:
         yield from _box_pairs(v[e], w[f])
     else:
+        ipctk.set_num_threads(1)
         tree = ipctk.LBVH()
         tree.build(np.vstack((v, w)), e, f + len(v))
         pairs = tree.detect_edge_face_candidates()

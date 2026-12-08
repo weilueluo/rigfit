@@ -12,7 +12,7 @@ from rigfit.core.topology import components, join_meshes, unit
 from rigfit.core.transforms import apply, mirror, so3_exp, transform_mesh
 from rigfit.core.types import Mesh, PlacementResult
 
-from ._placement_geometry import _aperture, _region, contact_level, support_level
+from ._placement_geometry import _cavity, _region, contact_level, seat_chain, support_level
 from ._placement_geometry import affine as _affine
 from ._placement_geometry import prior as _prior
 
@@ -104,6 +104,13 @@ def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
     scale0 = np.cbrt(np.linalg.det(prior[:3, :3]))
     normal = unit(center - region_center)
     locked = labels is not None or part.mode in ("single_boot", "hinge", "socket")
+    seated = not (
+        locked
+        or lower > 0
+        or (part.anchor is not None and ctx.target.joint is None)
+        or part.mode in ("paired_rigid", "tube", "tube_ik", "chain")
+    )
+    flip_offset = -2 * ((center - region_center) @ ctx.forward) * ctx.forward if seated else 0
     yaw_options = (0,) if locked or part.source_forward is not None else (0, 1, 2, 3)
     if len(yaw_options) == 4:
         # A partial color patch cannot disambiguate yaw by destroying a
@@ -121,7 +128,8 @@ def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
         key = (yaw, s, *shift)
         if key in cache:
             return cache[key]
-        matrix = _affine(so3_exp(ctx.up * (yaw * np.pi / 2)), s, center + shift, center)
+        site = center + shift + (flip_offset if yaw == 2 else 0)
+        matrix = _affine(so3_exp(ctx.up * (yaw * np.pi / 2)), s, site, center)
         counts = np.asarray([o.overlap(surface, matrix, corners) for o in observed])
         hits, positive, extra = counts.T
         recall = hits / np.maximum(1, positive)
@@ -154,14 +162,26 @@ def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
     best = min(starters, key=loss)
     yaw = yaw_options[next(i for i, s in enumerate(starters) if s is best)]
     shift, s = origin, 1.0
+
     # Do not infer motion along an unobserved depth axis, leave an open
     # support surface, or pull an enclosing cavity sideways off its bone.
-    axes = np.vstack([v.projection[:, :3] for v, k in zip(views, useful) if k])
-    proj = np.linalg.pinv(axes) @ axes
-    if lower > 0:
-        proj = np.outer(unit(ctx.target.axis), unit(ctx.target.axis)) @ proj
-    elif np.linalg.norm(center - region_center) > ctx.scale * ctx.config.gap_ratio:
-        proj = (np.eye(3) - np.outer(normal, normal)) @ proj
+    def observable(mask):
+        axes = np.vstack([v.projection[:, :3] for v, k in zip(views, mask) if k])
+        proj = np.linalg.pinv(axes) @ axes
+        if lower > 0:
+            axis = unit(ctx.target.axis)
+            return (
+                np.outer(axis, axis)
+                if np.linalg.norm(axis - proj @ axis) < 1e-8
+                else np.zeros((3, 3))
+            )
+        if np.linalg.norm(center - region_center) > ctx.scale * ctx.config.gap_ratio:
+            n = proj @ normal
+            if np.linalg.norm(n) > 1e-8:
+                proj -= np.outer(unit(n), unit(n))
+        return proj
+
+    proj = observable(useful)
     if not locked:
         for step in (0.6, 0.3, 0.15):
             for d in (ctx.up, ctx.forward, unit(np.cross(ctx.up, ctx.forward))):
@@ -207,9 +227,30 @@ def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
     if not keep.any() or loss(best) >= loss(old) - 1e-4 or improved[keep].mean() <= 0.005:
         return prior, {**diag, "fallback": "insufficient improvement over anatomical prior"}
     # A rejected view cannot justify a change along its unique sight direction.
-    rows = np.vstack([v.projection[:, :3] for v, k in zip(views, keep) if k])
-    if np.linalg.norm(shift - np.linalg.pinv(rows) @ rows @ shift) > 0.10 * radius:
-        return prior, {**diag, "fallback": "unsupported depth after outlier rejection"}
+    supported = observable(keep) @ shift
+    if np.linalg.norm(shift - supported) > 1e-8 * radius:
+        clamped = evaluate(yaw, s, supported)
+        if (
+            not np.all(clamped[1][keep] >= 0.5)
+            or (clamped[0] - old[0])[keep].mean() <= 0.005
+            or loss(clamped) >= loss(old)
+        ):
+            return prior, {**diag, "fallback": "unsupported depth after outlier rejection"}
+        best = clamped
+        diag.update(
+            translation_m=supported.tolist(),
+            color_iou=best[2].tolist(),
+            color_coverage=best[1].tolist(),
+        )
+    if (
+        yaw == 2
+        and seated
+        and keep.sum() == 1
+        and np.linalg.norm(flip_offset) > ctx.scale * ctx.config.gap_ratio
+    ):
+        unflipped = evaluate(0, s, supported)
+        if best[1][keep].item() < 0.7 or (best[0] - unflipped[0])[keep].item() < 0.1:
+            return prior, {**diag, "fallback": "single view does not distinguish support sides"}
     return best[4] @ prior, {**diag, "registration": "refined"}
 
 
@@ -336,7 +377,7 @@ def _depth(ctx, m, mat, view, radius):
     return mat, ambiguous, {"depth_shift_m": float(z * ctx.scale), "depth_minima": len(wells)}
 
 
-def _tube(ctx, part, fitted):
+def _tube(ctx, part, fitted, support=None):
     """Transport axial sections to a joint polyline using shortest-arc frame updates."""
     chain = ctx.target.chain
     if not part.bone_chain or not chain or part.preplaced:
@@ -382,9 +423,10 @@ def _tube(ctx, part, fitted):
         normal = unit(normal - next_axis * (normal @ next_axis))
         rotations.append(np.column_stack((normal, np.cross(next_axis, normal), next_axis)) @ base.T)
         old = next_axis
-    return fitted.with_vertices(
-        centers + np.einsum("nij,nj->ni", np.asarray(rotations)[seg], offsets)
-    )
+    xyz = centers + np.einsum("nij,nj->ni", np.asarray(rotations)[seg], offsets)
+    if support is not None:
+        xyz = seat_chain(ctx, fitted, xyz, centers, points, arc, s, seg, support)
+    return fitted.with_vertices(xyz)
 
 
 def _bilateral(ctx, fitted, preplaced):
@@ -440,10 +482,10 @@ def _bilateral(ctx, fitted, preplaced):
     return replace(fitted, vertices=xyz), np.asarray(pool)[groups]
 
 
-def _materialize(ctx, part, m, mat):
+def _materialize(ctx, part, m, mat, support=None):
     fitted = transform_mesh(replace(m, skin=None), mat)
     if part.mode in ("tube", "tube_ik", "chain"):
-        return _tube(ctx, part, fitted), (), None
+        return _tube(ctx, part, fitted, support), (), None
     if part.mode == "paired_rigid" and ctx.skeleton is not None:
         fitted, joints = _bilateral(ctx, fitted, part.preplaced)
         return fitted, (), joints
@@ -473,27 +515,41 @@ class P0:
             raise ValueError("placement requires a nonzero triangle mesh")
         if part.preplaced:
             out, instances, joints = _materialize(ctx, part, mesh, np.eye(4))
+            enclosed = part.enclose is True
+            if ctx.yieldable and part.enclose is None:
+                pivot = (mesh.vertices.min(0) + mesh.vertices.max(0)) / 2
+                enclosed = _cavity(
+                    ctx, part, Surface(mesh), Surface(ctx.body), pivot, np.eye(3), pivot
+                )[0]
             return PlacementResult(
                 out,
                 np.eye(4),
                 instances=instances,
                 diagnostics={"preplaced": True},
                 vertex_joints=joints,
+                enclosed=enclosed,
             )
-        mat, pivot, lower = _prior(ctx, part, mesh)
+        prior_surfaces = tuple(Surface(m) for m in ctx.colliders[1:])
+        mat, pivot, lower, chain_support, prior_enclosed = _prior(
+            ctx, part, mesh, return_support=True, prior_surfaces=prior_surfaces
+        )
         details = {"minimum_scale": float(lower)}
         views = select_views(observations.views, self.view_count) if self.view_count else []
         prior = mat.copy()
 
-        def finish(matrix, material, report, anatomical=None):
+        def materialize(matrix):
+            return _materialize(ctx, part, mesh, matrix, chain_support)
+
+        def finish(matrix, material, report, anatomical=None, enclosed=prior_enclosed):
             if self.view_count == 4 and not np.array_equal(matrix, prior):
                 if anatomical is None:
-                    anatomical = _materialize(ctx, part, mesh, prior)
+                    anatomical = materialize(prior)
                 rise = np.quantile(material[0].vertices @ ctx.up, 0.92) - np.quantile(
                     anatomical[0].vertices @ ctx.up, 0.92
                 )
                 if rise > 0.025 * ctx.scale:
                     matrix, material = prior, anatomical
+                    enclosed = prior_enclosed
                     report = {
                         "minimum_scale": float(lower),
                         "views": [],
@@ -503,7 +559,12 @@ class P0:
                     }
             out, instances, joints = material
             return PlacementResult(
-                out, matrix, instances=instances, vertex_joints=joints, diagnostics=report
+                out,
+                matrix,
+                instances=instances,
+                vertex_joints=joints,
+                diagnostics=report,
+                enclosed=enclosed,
             )
 
         if len(views) > 1 and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15)):
@@ -525,14 +586,15 @@ class P0:
             if observations.diagnostics.get(v.name, {}).get("evidence") == "positive support"
         ]
         if support and len(support) == len(views):
-            material = _materialize(ctx, part, mesh, prior)
+            material = materialize(prior)
             mat, decision = _concept_pose(ctx, part, material, prior, pivot, views, lower)
-            candidate = material if "fallback" in decision else _materialize(ctx, part, mesh, mat)
+            candidate = material if "fallback" in decision else materialize(mat)
             return finish(mat, candidate, {**details, **decision}, anatomical=material)
         if support:
             partial_names = {v.name for v in support}
             views = [v for v in views if v.name not in partial_names]
             details["views"] = [v.name for v in views]
+        enclosed = prior_enclosed
         if views:
             score = _scores(ctx, views)
             bounded = self.view_count == 4
@@ -548,8 +610,16 @@ class P0:
                 mat, loss = _register(ctx, mesh, prior, pivot, views, lower, score, bounded=bounded)
             scale = np.cbrt(np.linalg.det(mat[:3, :3]))
             _, center, spans = _region(ctx, part)
-            floor = _aperture(
-                ctx, part, Surface(mesh), Surface(ctx.body), pivot, mat[:3, :3] / scale, center
+            enclosed, floor, _ = _cavity(
+                ctx,
+                part,
+                Surface(mesh),
+                Surface(ctx.body),
+                pivot,
+                mat[:3, :3] / scale,
+                center,
+                prior_surfaces,
+                spans.max(),
             )
             details["minimum_scale"] = float(floor)
             if bounded and floor > _VISUAL_SCALE[1] * np.cbrt(np.linalg.det(prior[:3, :3])):
@@ -567,17 +637,18 @@ class P0:
                 details["fallback"] = "registered center outside anatomical region"
             if "fallback" in details:
                 mat = prior
-        out, instances, joints = _materialize(ctx, part, mesh, mat)
+        out, instances, joints = materialize(mat)
         if views and "fallback" not in details:
             final = score(mesh.with_vertices(out.vertices[: len(mesh.vertices)]), np.eye(4))
             details["silhouette_loss"] = final
             if final > 0.4:
                 details["fallback"] = "seating conflicts with observed silhouette"
                 mat = prior
-                out, instances, joints = _materialize(ctx, part, mesh, mat)
+                out, instances, joints = materialize(mat)
         if "fallback" in details:
             details["minimum_scale"] = float(lower)
-        return finish(mat, (out, instances, joints), details)
+            enclosed = prior_enclosed
+        return finish(mat, (out, instances, joints), details, enclosed=enclosed)
 
 
 class P1(P0):

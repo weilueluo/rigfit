@@ -209,6 +209,96 @@ def test_pinched_sleeve_warm_start_relieves_depth_without_splaying(context, cyli
     assert (np.ptp(x, axis=0) / np.ptp(v, axis=0)).max() < 1.12
 
 
+def test_warm_start_is_local_to_each_connected_panel(context, box):
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_support import warm_start
+
+    body = box()
+    panels = [
+        box((x, 0, z), (0.19, 0.2, 0.13)) for x, z in [(-0.25, 0.46), (0, -0.51), (0.25, 0.68)]
+    ]
+    m = join_meshes(panels)
+    field = Field((body,), context(body, PartSpec("part", m)).target)
+
+    def escape(panel):
+        return warm_start(field, panel.vertices, panel.faces, np.full(len(panel.vertices), 0.002))
+
+    first, second, clear = np.split(escape(m), 3)
+    for moved, panel in zip((first, second), panels):
+        np.testing.assert_allclose(moved, escape(panel), atol=1e-12)
+        assert not np.allclose(moved, panel.vertices)
+    np.testing.assert_array_equal(clear, panels[-1].vertices)
+    loose = np.array([[0, 0, 0.49], [0, 0, 0.7]])
+    out = escape(Mesh(np.vstack((m.vertices, loose)), m.faces))[-2:]
+    assert out[0, 2] >= 0.5
+    np.testing.assert_array_equal(out[1], loose[1])
+
+
+def test_rigid_enclosure_can_expand_without_raising_its_terminal_rim(context, cylinder):
+    from rigfit import Asset, Skeleton
+
+    pytest.importorskip("open3d")
+    body = cylinder(radius=0.41, height=0.6)
+    raw = cylinder(radius=0.4, height=0.74)
+    v = raw.vertices[:-2] - [0, 0, 0.11]
+    f = raw.faces[(raw.faces < len(v)).all(1)].copy()
+    peak = len(v) // 2
+    v[peak + 1 :, 2] -= 0.02
+    # A seam at the highest corner changes the exported q98, but not the welded q98.
+    i, j = np.where(f == peak)
+    f[i[1:], j[1:]] = len(v) + np.arange(len(i) - 1)
+    m = Mesh(np.vstack((v, np.repeat(v[[peak]], len(i) - 1, axis=0))), f)
+    local = np.repeat(np.eye(4)[None], 2, axis=0)
+    local[1, 2, 3] = 0.26
+    p = PartSpec("part", m, mode="rigid", bone="a", enclose=True, preplaced=True)
+    ctx = context(Asset((body,), Skeleton(("a", "b"), [-1, 0], local)), p)
+    out = S5().solve(ctx, p, PlacementResult(m, np.eye(4)))
+    assert out.diagnostics["instances"][0]["similarity_scale"] > 1
+    assert np.quantile(out.mesh.vertices @ ctx.up, 0.98) <= 0.26 + 1e-12
+    assert out.diagnostics["rest_crossings"] == 0 < out.diagnostics["initial_crossings"]
+
+
+def test_collar_pinned_growth_can_clear_a_core_beyond_the_translation_limit(cylinder):
+    from rigfit.core.types import Target
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_rigid import fit_rigid
+
+    up = np.array([0.0, 0.0, 1.0])
+    core = cylinder(radius=0.44, height=2.1)
+    raw = cylinder(radius=0.4, height=1.4)
+    v = raw.vertices[:-2]
+    faces = raw.faces[(raw.faces < len(v)).all(1)]
+    field = Field((core,), Target(np.zeros(3), core.vertices, up))
+    cap = np.quantile(v @ up, 0.98)
+    y, _, report = fit_rigid(field, v, faces, v.mean(0), 0.005, 6, False, True, ceiling=(up, cap))
+
+    assert field.sample(v)[0].max() < 0 < field.sample(y)[0].min()
+    assert report["similarity_scale"] > 1
+    assert -np.dot(report["translation_m"], up) > 0.035
+    assert np.quantile(y @ up, 0.98) == pytest.approx(cap, abs=1e-9)
+
+
+def test_downward_travel_can_clear_a_rigid_core_without_lifting_the_tip(cylinder):
+    from rigfit.core.types import Target
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_rigid import fit_rigid
+
+    up = np.array([0.0, 0.0, 1.0])
+    core = cylinder(0.4595, 0.44, n=48)
+    raw = cylinder(0.4, 0.5, n=48)
+    v = raw.vertices[:-2].copy()
+    v[49:, 2] -= 0.02  # One tip protrudes above the ordinary rim.
+    shell = Mesh(v, raw.faces[(raw.faces < len(v)).all(1)])
+    field = Field((core,), Target(np.zeros(3), core.vertices, up))
+    cap = 0.245
+    y, _, report = fit_rigid(
+        field, v, shell.faces, v.mean(0), 0.001, 6, False, True, ceiling=(up, cap)
+    )
+    assert field.count(shell.with_vertices(y)) == 0 < report["initial_crossings"]
+    assert (y @ up).max() <= cap and np.mean((y - v) @ up) < 0
+    assert np.linalg.norm(report["translation_m"]) <= 0.06 * shell.extent + 1e-12
+
+
 def test_clearance_audit_finds_depth_between_clear_vertices(context, box):
     from rigfit.stages._contact_geometry import Field
 
@@ -296,6 +386,8 @@ def test_core_only_default_falls_back_and_keeps_split_vertices(context, box, mon
     out = fit(box(), (p,), config=replace(FitConfig(), qa=False, culling="C0")).contacts[p.name]
     assert out.diagnostics["solver"] == "S2" and "open3d" in out.diagnostics["fallback"]
     assert seam_tear(raw, out.mesh) == 0
+    assert out.diagnostics["rest_crossings"] == count_crossings(out.mesh, box())
+    assert out.diagnostics["rest_crossings"] <= out.diagnostics["initial_crossings"]
 
 
 def test_rigid_manifold_finds_containment_and_coplanar_witnesses(context, box):
@@ -346,3 +438,151 @@ def test_contact_witnesses_do_not_depend_on_broad_phase_order(monkeypatch, conte
     monkeypatch.setattr(rigid, "crossing_pairs", reversed_pairs)
     for left, right in zip(before, collect()):
         np.testing.assert_array_equal(left, right)
+
+
+def test_sagittal_contact_and_reflected_instance_transforms(context, box):
+    pytest.importorskip("open3d")
+    base = box()
+    lower = box((0.08, -0.09, 0.50), (0.25, 0.27, 0.045), "layer")
+    panel = box((0, 0, 0.51), (0.5, 0.36, 0.045))
+    for paired in (False, True):
+        source = (
+            join_meshes([box((s * 0.25, 0, 0.51), (0.2, 0.35, 0.05)) for s in (-1, 1)])
+            if paired
+            else panel
+        )
+        p = PartSpec(
+            "panel",
+            source,
+            mode="paired_rigid" if paired else "rigid",
+            over=("layer",),
+            preplaced=True,
+        )
+        ctx = replace(context(base, p), colliders=(base, lower))
+        out = S5().solve(ctx, p, PlacementResult(source, np.eye(4)))
+        records = out.diagnostics["instances"]
+        assert out.diagnostics["rest_crossings"] <= out.diagnostics["initial_crossings"]
+        t, r = np.array(records[0]["translation_m"]), np.array(records[0]["rotation_vector"])
+        if paired:
+            np.testing.assert_allclose(records[1]["translation_m"], t * [-1, 1, 1], atol=1e-14)
+            np.testing.assert_allclose(records[1]["rotation_vector"], r * [1, -1, -1], atol=1e-14)
+            assert records[0]["similarity_scale"] == records[1]["similarity_scale"]
+        else:
+            np.testing.assert_array_equal([t[0], r[1], r[2]], 0)
+
+
+def test_deep_local_contact_stays_oriented_and_bounded(context, box):
+    pytest.importorskip("open3d")
+    from rigfit.stages._contact_geometry import Field, _damp_inversions, _inverted_faces, lift
+    from rigfit.stages._contact_support import warm_start
+    from rigfit.stages.contact_s5 import _elastic
+
+    cloth = _patch(17, lambda x, y: 0.53 - 0.14 * np.exp(-25 * ((x - 0.5) ** 2 + (y - 0.5) ** 2)))
+    body = box(size=(2, 2, 1))
+    p = PartSpec("patch", cloth, preplaced=True, mode="wrap")
+    ctx = context(body, p)
+    field = Field((body,), ctx.target)
+    x, f = cloth.vertices, cloth.faces
+    folded = x.copy()
+    folded[len(x) // 2, 0] += 0.18
+    assert _inverted_faces(x, folded, f).any()
+    assert not _inverted_faces(x, _damp_inversions(x, folded, x, f), f).any()
+    g = np.full(len(x), 0.002)
+    y = warm_start(field, x, f, g)
+    elastic, _ = _elastic(field, x, f, g, 5, 1e-6)
+    detail = x + [0.002, 0, 0.008]
+    transported = lift(x, elastic, f, detail, fine_faces=f)
+    assert not _inverted_faces(detail, transported, f).any()
+    out = _solve(context, body, p)
+    for state in (y, elastic, out.mesh.vertices):
+        assert not _inverted_faces(x, state, f).any()
+        assert np.linalg.norm(state - x, axis=1).max() < 0.18
+    assert out.diagnostics["rest_crossings"] < out.diagnostics["initial_crossings"]
+
+
+def test_continuous_lift_keeps_subtriangle_detail_oriented_across_a_broad_contact(context, box):
+    from rigfit.stages._contact_continuation import continued_lift
+    from rigfit.stages._contact_geometry import Field, _inverted_faces
+    from rigfit.stages.contact_s5 import _Samples
+
+    def height(x, y):
+        return 0.53 - 0.08 * np.exp(-14 * ((x - 0.5) ** 2 + (y - 0.5) ** 2))
+
+    coarse, fine = _patch(9, height), _patch(23, height)
+    body = box(size=(2, 2, 1))
+    field = Field((body,), context(body, PartSpec("panel", fine)).target, gap=0.002)
+    x = continued_lift(
+        field,
+        coarse.vertices,
+        fine.vertices,
+        fine.faces,
+        _Samples(coarse.vertices, coarse.faces),
+        np.full(len(coarse.vertices), 0.002),
+        8,
+    )
+    assert field.count(fine.with_vertices(x)) < field.count(fine)
+    assert not _inverted_faces(fine.vertices, x, fine.faces).any()
+
+
+def test_local_order_sees_an_open_outer_sheet_without_reaching_the_far_wall(context, box):
+    from rigfit.stages._contact_geometry import Field
+
+    b = box()
+    sheet = Mesh(
+        [[-0.5, -0.5, 0.55], [0.5, -0.5, 0.55], [0.5, 0.5, 0.55], [-0.5, 0.5, 0.55]],
+        [[0, 1, 2], [0, 2, 3]],
+        "sheet",
+    )
+    field = Field((b, sheet), context(b, PartSpec("p", b)).target, ("sheet",), gap=0.002)
+    q = np.array([[0, 0, 0.525], [0, 0, 0.499]])
+    ordered, _ = field.order(q, np.ones(2), np.zeros_like(q))
+    np.testing.assert_allclose(ordered, [-0.025, 1], atol=1e-7)
+
+
+def test_rigid_audit_rejects_a_misleading_smooth_descent(context, box):
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_rigid import fit_rigid
+
+    class BiasedProxy(Field):
+        def ordered_sample(self, x):
+            return 0.507 - x[:, 2], np.broadcast_to([0, 0, -1.0], x.shape)
+
+    body = box()
+    m = box((0, 0, 0.51), (0.50, 0.4, 0.018))
+    field = BiasedProxy((body,), context(body, PartSpec("plate", m)).target)
+    v, _, _ = fit_rigid(field, m.vertices, m.faces, m.vertices.mean(0), 0.002, 6, False, False)
+    # The proxy requests a downward shift through the box top.
+    assert field.count(m.with_vertices(m.vertices - [0, 0, 0.005])) > 0
+    assert field.count(m.with_vertices(v)) == field.count(m) == 0
+
+
+def test_separate_mirrored_parts_reuse_a_feasible_reflected_fit(context, box):
+    pytest.importorskip("open3d")
+    base = box()
+    solve = S5()
+    left = box((-0.32, 0, 0.509), (0.2, 0.25, 0.025), "left")
+    right = box((0.32, 0, 0.509), (0.2, 0.25, 0.025), "right")
+    p = PartSpec("left", left, mode="rigid", preplaced=True)
+    ctx = context(base, p)
+    a = solve.solve(ctx, p, PlacementResult(left, np.eye(4)))
+    b = solve.solve(
+        replace(ctx, colliders=(base, a.mesh)),
+        replace(p, name="right", mesh=right),
+        PlacementResult(right, np.eye(4)),
+    )
+    ra, rb = (r.diagnostics["instances"][0] for r in (a, b))
+    assert rb["mirrored_attachment"]
+    np.testing.assert_allclose(rb["translation_m"], np.array(ra["translation_m"]) * [-1, 1, 1])
+    assert rb["similarity_scale"] == ra["similarity_scale"]
+
+
+def test_radial_support_does_not_take_a_long_exit(context, box):
+    from rigfit.stages._contact_geometry import Field
+
+    b = box()
+    ctx = context(b, PartSpec("part", b))
+    field = Field((b,), replace(ctx.target, center=np.zeros(3), axis=np.array([0, 0, 1.0])))
+    # A radial exit exists 0.12 m away and is shorter than twice the requested
+    # displacement, but outside the body's geometric trust radius.
+    push = np.array([[0, 0, 0.1]])
+    np.testing.assert_array_equal(field.support(np.array([[0.38, 0, 0]]), push.copy(), 0.002), push)

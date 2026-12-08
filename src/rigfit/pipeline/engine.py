@@ -94,6 +94,16 @@ def _alias(path, other):
     )
 
 
+def _shell_context(ctx):
+    keep = [i for i, m in enumerate(ctx.colliders) if not i or m.name not in ctx.yieldable]
+    return replace(
+        ctx,
+        colliders=tuple(ctx.colliders[i] for i in keep),
+        posed_colliders=tuple(tuple(stack[i] for i in keep) for stack in ctx.posed_colliders),
+        config=replace(ctx.config, gap_ratio=ctx.shell_gap_ratio),
+    )
+
+
 class RigFitPipeline:
     def __init__(self, config=None, *, registry=None):
         self.config = config or FitConfig()
@@ -206,8 +216,26 @@ class RigFitPipeline:
         posed = [[_base_at(asset, p)] for p in motion]
         lower = [welded_surface(body)]
         places, contacts, skins, parts = {}, {}, {}, {}
+        specs = {p.name: p for p in spec.parts}
+        targets, initial_depth = {}, {}
+        lined_shells = set()
         raw = {"base": body}
         raw_surfaces = [Surface(body)] if cfg.qa else []
+
+        def bind_layer(ctx, p, outcome):
+            name = p.name
+            contacts[name] = outcome
+            skin = transfer.transfer(ctx, p, places[name], outcome)
+            skins[name] = replace(
+                skin, mesh=replace(skin.mesh, name=name), fitted=replace(skin.fitted, name=name)
+            )
+            parts[name].update(
+                skin=dict(skin.diagnostics),
+                contact_max_violation_m=outcome.max_violation_m,
+                contact_diagnostics=dict(outcome.diagnostics),
+            )
+            return skins[name]
+
         for part in _order(spec.parts):
             name = part.name
             if any(k != "base" and k not in skins for k in part.over):
@@ -227,6 +255,17 @@ class RigFitPipeline:
                 target = adapter.target(
                     spec, part, rigged if joint_hint else body, asset.skeleton, palette
                 )
+                targets[name] = target
+                yieldable = (
+                    tuple(
+                        n
+                        for n in skins
+                        if n in part.over
+                        and specs[n].mode in ("drape", "deformable", "sleeved", "sleeveless")
+                    )
+                    if part.mode == "rigid" and getattr(contact, "yields_under_shell", False)
+                    else ()
+                )
                 ctx = StageContext(
                     body,
                     bind,
@@ -239,6 +278,8 @@ class RigFitPipeline:
                     up,
                     forward,
                     cfg,
+                    yieldable,
+                    tuple(n for n in part.over if n in lined_shells),
                 )
                 obs = (
                     VisionResult(())
@@ -252,7 +293,18 @@ class RigFitPipeline:
                 continue
             if placed.mesh is None:
                 raise ValueError(f"{name}: placement returned no mesh")
-            outcome = contact.solve(ctx, part, placed)
+            tuck = ctx.yieldable if placed.enclosed else ()
+            solid_ctx = _shell_context(ctx) if tuck else ctx
+            outcome = contact.solve(solid_ctx, part, placed)
+            if tuck:
+                outcome = replace(
+                    outcome,
+                    diagnostics={
+                        **outcome.diagnostics,
+                        "yieldable_layers": list(tuck),
+                        "shell_clearance_m": solid_ctx.config.gap_ratio * ctx.scale,
+                    },
+                )
             contacts[name] = outcome
             needs_hint = bool(outcome.diagnostics.get("needs_hint", False))
             parts[name].update(
@@ -264,31 +316,42 @@ class RigFitPipeline:
             raw[name] = placed.mesh
             if needs_hint:
                 continue
-            skin = transfer.transfer(ctx, part, placed, outcome)
-            skin = replace(
-                skin, mesh=replace(skin.mesh, name=name), fitted=replace(skin.fitted, name=name)
-            )
-            skins[name] = skin
-            parts[name]["skin"] = dict(skin.diagnostics)
+            skin = bind_layer(solid_ctx, part, outcome)
+            if tuck:
+                from rigfit.stages._contact_yield import yield_under_shell
+
+                lined_shells.add(name)
+                shell = Surface(skin.fitted)
+                axis = unit(target.axis) if target.joint is not None and target.axis.any() else up
+                indices = {m.name: i for i, m in enumerate(lower)}
+                for j, n in enumerate(tuck):
+                    i = indices[n]
+                    under_ctx = replace(
+                        ctx,
+                        target=targets[n],
+                        colliders=tuple(lower[:i]),
+                        yieldable=(),
+                        posed_colliders=tuple(tuple(stack[:i]) for stack in posed),
+                    )
+                    yielded = yield_under_shell(
+                        under_ctx,
+                        specs[n],
+                        contacts[n],
+                        shell,
+                        axis,
+                        outer_layers=len(tuck) - 1 - j,
+                        material=places[n].mesh,
+                    )
+                    if yielded is not contacts[n]:
+                        under = bind_layer(under_ctx, specs[n], yielded)
+                        lower[i] = welded_surface(under.fitted)
+                        for p, stack in zip(motion, posed):
+                            stack[i] = evaluate(under.mesh, p)
             if cfg.qa:
-                labels = placed.vertex_joints
-                if placed.instances:
-                    labels = np.zeros(len(placed.mesh.vertices), int)
-                    for i, (lo, hi, _) in enumerate(placed.instances):
-                        labels[lo:hi] = i
                 points = placed.mesh.vertices[np.unique(placed.mesh.faces)]
                 distances = np.concatenate([s.signed_distance(points) for s in raw_surfaces])
                 depth = -distances[distances < 0] * 1000
-                parts[name]["shape"] = measure_shape(
-                    placed.mesh,
-                    skin.fitted,
-                    mode=part.mode,
-                    wall_pairs=_wall_pairs(part, placed),
-                    instance_labels=labels,
-                    initial_penetration_mm=float(np.percentile(depth, 99)) if len(depth) else 0.0,
-                    gap_m=ctx.scale * cfg.gap_ratio,
-                    scale=ctx.scale,
-                )
+                initial_depth[name] = float(np.percentile(depth, 99)) if len(depth) else 0.0
                 raw_surfaces.append(Surface(placed.mesh))
             lower.append(welded_surface(skin.fitted))
             for p, stack in zip(motion, posed):
@@ -302,6 +365,23 @@ class RigFitPipeline:
         )
         metrics = {}
         if cfg.qa:
+            for name, skin in skins.items():
+                part, placed = specs[name], places[name]
+                labels = placed.vertex_joints
+                if placed.instances:
+                    labels = np.zeros(len(placed.mesh.vertices), int)
+                    for i, (lo, hi, _) in enumerate(placed.instances):
+                        labels[lo:hi] = i
+                parts[name]["shape"] = measure_shape(
+                    placed.mesh,
+                    skin.fitted,
+                    mode=part.mode,
+                    wall_pairs=_wall_pairs(part, placed),
+                    instance_labels=labels,
+                    initial_penetration_mm=initial_depth[name],
+                    gap_m=body.extent * cfg.gap_ratio,
+                    scale=body.extent,
+                )
             metrics["placed"] = layer_stack(raw)
             metrics["fitted"] = layer_stack(
                 {"base": body, **{k: s.fitted for k, s in skins.items()}}

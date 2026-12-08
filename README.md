@@ -26,12 +26,6 @@ Each plate below uses fixed orthographic cameras, calibrated three-point AgX lig
 
 ![Mech walker multi-angle comparison across 2D concept, Tripo H3.5 whole, Blender SW+DT, RSWT+ARAP, and rigfit default](docs/img/comparison_mech.jpg)
 
-### Multi-species and static rigs (CC0, `generic` preset)
-
-`rigfit` core carries no humanoid assumptions. The same `generic` preset and `P0 + S5 + W2 + C2` config fits hexapodal winged dragons, quadrupeds, custom-rig mechs, and static modular props:
-
-![Multi-species CC0 showcase comparing raw placement and rigfit default across winged dragon, quadruped warhorse, custom-rig mech, and static modular prop](docs/img/multispecies.jpg)
-
 ## Quickstart
 
 Install with the `[contact]` extra for accelerated `S5` clearance (Open3D CPU ray scenes, proxy simplification, and optional IPC diagnostics):
@@ -61,19 +55,19 @@ print(result.report.status, result.report.qa["fitted"]["raw_crossings"])
 
 ## Measured results
 
-Comparison on the three multi-part Tripo H3.5 PBR assemblies (77k–155k vertices per part, Windows CPU host, zero per-subject parameters). All 52 `rigfit` display and unculled reference exports passed Khronos `glTF-Validator` with 0 errors and 0.000 mm seam tear.
+Comparison on the three multi-part Tripo H3.5 PBR assemblies (77k–155k vertices per part, Windows CPU host, zero per-subject parameters, commit `8d78409`). All 24 `rigfit` H3.5 display and unculled reference exports passed Khronos `glTF-Validator` with 0 errors and 0.000 mm seam tear.
 
 | Method | Ranger hits (cloth / total) ↓ | Warhorse hits (cloth / total) ↓ | Mech hits (cloth / total) ↓ | Cloth p95 strain % | Swappable & rigged | Notes |
 |---|---:|---:|---:|---:|---|---|
-| **`rigfit` Default (`P0+S5+W2+C2`)** | **6,967 / 25,460** | **70 / 17,569** | **2,442 / 14,607** | **24.9–31.6** | Yes | Zero images; 20/20 replays matched to 0.000 mm |
-| `rigfit` Raw (`P0+S0+W0+C0`) | 21,141 / 39,834 | 5,464 / 28,565 | 5,993 / 19,354 | 0.0 | Yes | Placement + nearest weights baseline |
+| **`rigfit` Default (`P0+S5+W2+C2`)** | **5,903 / 18,761** | **284 / 16,519** | **7,192 / 18,008** | **22.2–46.3** | Yes | Zero images; reduced crossings on 3/3 subjects |
+| `rigfit` Raw (`P0+S0+W0+C0`) | 21,963 / 39,594 | 5,464 / 28,565 | 13,204 / 27,419 | 0.0 | Yes | Placement + nearest weights baseline |
 | Blender Shrinkwrap + DT | 123,487 / 172,251 | 12,727 / 100,231 | 32,941 / 80,256 | 206.6–265.7 | Yes | More rest hits than input on 3/3 subjects |
 | RSWT + ARAP | 128,322 / 198,094 | 7,789 / 31,794 | 31,030 / 72,711 | 106.1–209.7 | Yes | Seed fallback on all 3 subjects |
 | Blender Cloth Collision | — | — | — | — | Yes | Timed out at step 5/15 (~1 h, 16.4–19.1 GiB commit) |
 | pyuipc GPU IPC | — | — | — | — | Yes | Rejected initial state at frame 0 on 3/3 subjects |
 | Tripo H3.5 Whole | — | — | — | — | No | 4.8–5.0M tris, 1 mesh, 0 skins, no stress pose |
 
-Full 26-run H3.5 tables, 7-assembly CC0 results, stage timings, and determinism measurements: [docs/benchmarks.md](docs/benchmarks.md).
+Full H3.5 ablation tables and stage timings: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Architecture
 
@@ -111,9 +105,9 @@ Use the same names on the CLI, for example `rigfit fit assembly.json -o raw.glb 
 
 ## Known limits
 
-- **Residual intersections on attached rigid armor.** `S5` bounds rigid translation (<= 3.5% of instance extent, capped at 35 mm) and scale (`[0.95, 1.15]`) so boots, saddles, and shoulder pods stay on their anatomical supports instead of ejecting into empty air. Residual crossings are measured and reported in `fit.json`.
-- **Static prop overlap.** On the seven-assembly CC0 set, `rigfit` reduced crossings on 6/7 assemblies; the tightly nested static prop (`pair07`) increased by 6 crossings (`15,711 → 15,717`).
-- **Sparse skin-solve time on dense Tripo meshes.** With `W2` (SciPy SuperLU), binding 3–4 parts of ~77k vertices each takes 410–605 s on CPU (versus 25–55 s for isolated `S5` contact). Install `.[cholespy]` and pass `--weights W3` when binding dense meshes in batch.
+- **Residual intersections on attached rigid armor.** `S5` bounds rigid translation and scale (`[0.95, 1.15]`) to preserve attachment. The normal translation budget is 3.5% of instance extent (35 mm maximum); only outward trials that strictly reduce exact crossings may reach 6% (60 mm maximum). Residual crossings are measured and reported in `fit.json`.
+- **Cloth compression under lined rigid shells.** Tucking loose cloth into a tight corridor between a base mesh and an enclosing rigid shell can raise hidden under-layer edge strain (up to `46.3%` p95 on the Ranger tunic) when the rigid lining leaves little clearance.
+- **CPU solve time on dense Tripo meshes.** Fitting 3–4 parts of ~77k vertices each takes 394–651 s total stage time in concurrent 4-slot CPU batch runs (`215–519 s` in `S5` contact and `24–162 s` in `W2` SuperLU skinning). Install `.[cholespy]` and pass `--weights W3` to speed up sparse skinning in batch.
 - **glTF codec scope.** Supports indexed/non-indexed triangles, PBR maps, embedded/local PNG/JPEG textures, 4 or 8 skin influences, and joint TRS animation. Rejects morph targets, compressed primitives (Draco/Meshopt), and multi-skin scenes.
 
 ## License
