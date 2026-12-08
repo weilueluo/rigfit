@@ -140,6 +140,14 @@ def join_meshes(meshes, name="mesh") -> Mesh:
                 )
                 if k == "TANGENT":
                     a[:, [0, 3]] = 1
+            if (
+                k.startswith("COLOR_")
+                and a.shape[1] == 3
+                and any(
+                    k in other.attributes and other.attributes[k].shape[1] == 4 for other in meshes
+                )
+            ):
+                a = np.column_stack((a, np.ones(len(a), dtype=a.dtype)))
             values.append(a)
         attrs[k] = np.concatenate(values)
     skin = None

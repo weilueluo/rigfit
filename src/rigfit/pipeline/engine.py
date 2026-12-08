@@ -1,6 +1,8 @@
 """Resolve adapters, fit layers in order, and keep collision and display assets separate."""
 
-from dataclasses import replace
+import json
+from collections import Counter
+from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -151,6 +153,23 @@ class RigFitPipeline:
                 )
             ):
                 raise ValueError("reference uses a different joint palette")
+            if asset.base_mesh_count != base.base_mesh_count:
+                raise ValueError("reference has different base mesh blocks")
+            for shown, full in zip(asset.meshes[: asset.base_mesh_count], base.meshes):
+                if (
+                    not np.array_equal(shown.vertices, full.vertices)
+                    or (shown.skin is None) != (full.skin is None)
+                    or (
+                        shown.skin is not None
+                        and (
+                            not np.array_equal(shown.skin.joints, full.skin.joints)
+                            or not np.array_equal(shown.skin.values, full.skin.values)
+                        )
+                    )
+                ):
+                    raise ValueError("reference base vertices or skin differ from display")
+                if Counter(map(tuple, shown.faces)) - Counter(map(tuple, full.faces)):
+                    raise ValueError("display contains faces absent from reference")
         layers = {"base": base.meshes[: base.base_mesh_count]}
         for i, m in enumerate(asset.meshes[asset.base_mesh_count :]):
             key = m.name if m.name not in layers else f"{m.name}#{i}"
@@ -180,6 +199,7 @@ class RigFitPipeline:
             raise ValueError("base needs nonzero triangle geometry")
         donors = tuple(m for m in asset.meshes if m.skin is not None)
         bind = join_meshes(donors, "base") if donors else _geometry(asset.meshes)
+        rigged = evaluate(bind, palette) if donors and body.skin is None else body
         up, forward = _axes(spec)
         # Harmonization compares other poses to the actual fitting frame.
         motion = tuple(p for p in samples if p is not None and not np.array_equal(p, palette))
@@ -197,7 +217,15 @@ class RigFitPipeline:
             else:
                 src = self.read(part.mesh, codec=cfg.codec)
                 mesh = join_meshes(tuple(replace(m, skin=None) for m in src.meshes), name)
-                target = adapter.target(spec, part, body, asset.skeleton, palette)
+                joint_hint = (
+                    part.bone
+                    or part.bone_chain
+                    or part.region
+                    or (isinstance(part.anchor, str) and part.anchor not in spec.sockets)
+                )
+                target = adapter.target(
+                    spec, part, rigged if joint_hint else body, asset.skeleton, palette
+                )
                 ctx = StageContext(
                     body,
                     bind,
@@ -280,14 +308,16 @@ class RigFitPipeline:
         return FitResult(refs, display, places, contacts, skins, report)
 
     def fit(
-        self, base, parts=None, *, config=None, output=None, reference_output=None
+        self, base, parts=None, *, config=None, output=None, reference_output=None, report=None
     ) -> FitResult:
         cfg = config or self.config
+        protected = []
         if isinstance(base, (str, Path)) and Path(base).suffix.lower() in (
             ".yaml",
             ".yml",
             ".json",
         ):
+            protected.append(Path(base))
             base = load_spec(base)
         if isinstance(base, AssemblySpec):
             if parts is not None:
@@ -308,13 +338,23 @@ class RigFitPipeline:
                     )
                     specs.append(PartSpec(name, p))
             spec = AssemblySpec(base, tuple(specs))
+        protected.extend(
+            Path(p)
+            for p in (spec.base, *(p.mesh for p in spec.parts))
+            if isinstance(p, (str, Path))
+        )
+        if reference_output and not output:
+            raise ValueError("reference_output requires a display output")
+        if report is not None:
+            path = Path(report)
+            if path.suffix.lower() != ".json":
+                raise ValueError("fit report requires a .json path")
+            destinations = [Path(p) for p in (output, reference_output) if p]
+            if any(_alias(path, p) for p in (*protected, *destinations)):
+                raise ValueError("report must not overwrite an input or output")
+            protected.append(path)
         result = self._fit(spec, cfg)
         if output is not None and result.report.status == "fitted":
-            protected = [
-                Path(p)
-                for p in (spec.base, *(p.mesh for p in spec.parts))
-                if isinstance(p, (str, Path))
-            ]
             self.write(
                 result,
                 output,
@@ -322,6 +362,10 @@ class RigFitPipeline:
                 protected=protected,
                 codec=cfg.codec,
             )
+        if report is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = json.dumps(asdict(result.report), indent=2, allow_nan=False) + "\n"
+            path.write_text(text, encoding="utf-8")
         return result
 
     def write(self, result, path, *, reference_output=None, protected=(), codec=None):
@@ -350,6 +394,10 @@ class RigFitPipeline:
                 pending.unlink(missing_ok=True)
 
 
-def fit(base, parts=None, *, config=None, output=None, reference_output=None) -> FitResult:
+def fit(
+    base, parts=None, *, config=None, output=None, reference_output=None, report=None
+) -> FitResult:
     """Fit an AssemblySpec, manifest path, or mesh plus iterable of PartSpec objects."""
-    return RigFitPipeline(config).fit(base, parts, output=output, reference_output=reference_output)
+    return RigFitPipeline(config).fit(
+        base, parts, output=output, reference_output=reference_output, report=report
+    )

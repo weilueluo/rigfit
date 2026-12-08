@@ -52,6 +52,16 @@ def test_custom_stage_and_ordering(box):
         engine.fit(box(), (replace(p, over=("b",)), q), config=config)
 
 
+def test_joint_region_uses_skinned_geometry_on_mixed_base(humanoid, box):
+    cfg = rigfit.FitConfig(gap_ratio=0, contact="S0", culling="C0", sweep_degrees=0, qa=False)
+    mixed = replace(humanoid, meshes=(*humanoid.meshes, box((6, 0, 0))))
+    part = rigfit.PartSpec("loop", box(), bone="Head", mode="wrap")
+    expected = rigfit.fit(humanoid, [part], config=cfg)
+    actual = rigfit.fit(mixed, [part], config=cfg)
+    assert actual.placements["loop"].diagnostics == expected.placements["loop"].diagnostics
+    assert actual.reference.base_mesh_count == 2
+
+
 def test_cli_commands_and_missing_observation(box, tmp_path, capsys):
     codec = GltfCodec()
     base, part, out, spec = (
@@ -113,3 +123,37 @@ def test_fit_protects_reference_and_input_files(box, tmp_path):
     with pytest.raises(ValueError, match="unculled"):
         engine.qa(out)
     assert engine.qa(out, reference=ref)["pose_count"] == 1
+    with pytest.raises(ValueError, match="reference base vertices"):
+        engine.qa(out, reference=box((2, 0, 0)))
+    with pytest.raises(ValueError, match="report"):
+        rigfit.fit(spec, config=cfg, report=path)
+
+
+def test_cli_pose_files_drive_fitting_and_qa(humanoid, tmp_path, capsys):
+    codec = GltfCodec()
+    codec.write(tmp_path / "body.glb", humanoid)
+    manifest = tmp_path / "spec.json"
+    manifest.write_text(json.dumps({"base": "body.glb", "parts": []}))
+    pose = humanoid.skeleton.rest_local.copy()
+    pose[1, 0, 3] += 0.1
+    fit_pose, samples, output = (tmp_path / f for f in ("fit.json", "samples.json", "scene.glb"))
+    fit_pose.write_text(json.dumps(pose.tolist()))
+    samples.write_text(json.dumps([pose.tolist()]))
+    assert (
+        main(
+            [
+                "fit",
+                str(manifest),
+                "-o",
+                str(output),
+                "--fit-pose",
+                str(fit_pose),
+                "--poses",
+                str(samples),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["qa"]["pose_stress"]["pose_count"] == 2
+    assert main(["qa", str(output), "--poses", str(samples)]) == 0
+    assert json.loads(capsys.readouterr().out)["pose_count"] == 2

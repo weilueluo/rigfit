@@ -32,21 +32,33 @@ P0 = "rigfit.stages.placement:P0"
 P1 = "rigfit.stages.placement:P1"
 P2 = "rigfit.stages.placement:P2"
 P3 = "rigfit.stages.placement:P3"
+P0_0view = "rigfit.stages.placement:P0"
+P1_1view = "rigfit.stages.placement:P1"
+P2_2view = "rigfit.stages.placement:P2"
+P3_4view = "rigfit.stages.placement:P3"
 
 [project.entry-points."rigfit.contact_solvers"]
 S0 = "rigfit.stages.contact:S0"
 S2 = "rigfit.stages.contact:S2"
 S5 = "rigfit.stages.contact:S5"
+S0_raw = "rigfit.stages.contact:S0"
+S2_al_pd = "rigfit.stages.contact:S2"
 
 [project.entry-points."rigfit.weight_solvers"]
 W0 = "rigfit.stages.skinning:W0"
 W2 = "rigfit.stages.skinning:W2"
 W3 = "rigfit.stages.skinning:W3"
+W0_nearest = "rigfit.stages.skinning:W0"
+W2_rswt_splu = "rigfit.stages.skinning:W2"
+W3_cholespy = "rigfit.stages.skinning:W3"
 
 [project.entry-points."rigfit.culling_solvers"]
 C0 = "rigfit.stages.culling:C0"
 C1 = "rigfit.stages.culling:C1"
 C2 = "rigfit.stages.culling:C2"
+C0_none = "rigfit.stages.culling:C0"
+C1_rest_ray = "rigfit.stages.culling:C1"
+C2_posesweep_rays = "rigfit.stages.culling:C2"
 
 [project.entry-points."rigfit.vision_providers"]
 null = "rigfit.stages.vision:NullVision"
@@ -65,7 +77,7 @@ rigfit = ["py.typed", "codecs/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--basetemp=build/test-runs"
+addopts = "--basetemp=.test-runs"
 
 [tool.ruff]
 target-version = "py311"

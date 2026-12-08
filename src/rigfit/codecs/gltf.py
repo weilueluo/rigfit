@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 
-from rigfit.core.topology import join_meshes
+from rigfit.core.topology import join_meshes, unit, vertex_normals
 from rigfit.core.transforms import decompose, transform_mesh, trs
 from rigfit.core.types import (
     Animation,
@@ -286,6 +286,14 @@ def _write_mesh(w, m, materials):
     m = transform_mesh(m, _C.T)
     attrs = {"POSITION": w.access(m.vertices, "VEC3", 5126, target=34962, bounds=True)}
     for name, a in m.attributes.items():
+        if name == "NORMAL":
+            a = unit(a)
+            bad = ~a.any(1)
+            if bad.any():
+                a[bad] = vertex_normals(m.vertices, m.faces)[bad]
+                a[~a.any(1)] = [0, 1, 0]
+        if name == "TANGENT" and (np.any(~a[:, :3].any(1)) or np.any(abs(a[:, 3]) != 1)):
+            raise ValueError("glTF tangents need nonzero directions and handedness +/-1")
         width = 1 if a.ndim == 1 else a.shape[1]
         attrs[name] = w.access(a, "SCALAR" if width == 1 else f"VEC{width}", 5126, target=34962)
     if m.skin is not None:
@@ -325,6 +333,14 @@ class GltfCodec:
         active = _active(r.doc, parents)
         nodes = r.doc["nodes"]
         skins = {nodes[i]["skin"] for i in active if "skin" in nodes[i]}
+        if not skins:
+            standalone = [
+                i
+                for i, s in enumerate(r.doc.get("skins", ()))
+                if s["joints"] and set(s["joints"]).issubset(active)
+            ]
+            if len(standalone) == 1:
+                skins = set(standalone)
         if len(skins) > 1:
             raise ValueError("multiple skin palettes in one asset are not supported")
         sk, lut = _read_skeleton(r, skins.pop(), parents, world) if skins else (None, {})

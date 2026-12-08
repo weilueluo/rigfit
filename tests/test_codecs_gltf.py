@@ -83,3 +83,48 @@ def test_manifest_rejects_bad_fields_and_loads_yaml(tmp_path):
     path.write_text("base: b.glb\nparts:\n  - {name: x, mesh: p.obj, typo: 2}")
     with pytest.raises(ValueError, match="unknown property"):
         load_spec(path)
+
+
+@pytest.mark.parametrize("ext", [".obj", ".ply", ".stl"])
+def test_static_triangle_formats(box, tmp_path, ext):
+    from rigfit.codecs.obj_stl import StaticMeshCodec
+    from rigfit.core.types import Asset
+
+    mesh = box((2, -3, 1), (0.2, 0.7, 1.3))
+    path = tmp_path / ("bracket" + ext)
+    codec = StaticMeshCodec()
+    codec.write(path, Asset((mesh,)))
+    got = codec.read(path).meshes[0]
+    np.testing.assert_allclose(got.vertices.min(0), mesh.vertices.min(0), atol=1e-6)
+    np.testing.assert_allclose(got.vertices.max(0), mesh.vertices.max(0), atol=1e-6)
+    assert len(got.faces) == len(mesh.faces)
+
+
+def test_eight_influences_survive_export(box, tmp_path):
+    from rigfit.core.types import Asset, Skeleton
+    from rigfit.stages.skinning import quantize
+
+    sk = Skeleton(
+        tuple(f"j{i}" for i in range(8)), [-1, *range(7)], np.repeat(np.eye(4)[None], 8, axis=0)
+    )
+    m = box()
+    m = replace(m, skin=quantize(np.tile(np.arange(1, 9), (len(m.vertices), 1)), 8))
+    path = tmp_path / "eight.gltf"
+    codec = GltfCodec()
+    codec.write(path, Asset((m,), sk))
+    attrs = json.loads(path.read_bytes())["meshes"][0]["primitives"][0]["attributes"]
+    assert {"JOINTS_1", "WEIGHTS_1"} <= attrs.keys()
+    got = codec.read(path).meshes[0].skin
+    np.testing.assert_array_equal(got.weights, m.skin.weights)
+    np.testing.assert_array_equal(got.joints, m.skin.joints)
+
+
+def test_skeleton_on_unweighted_base_can_supply_joint_anchors(humanoid, tmp_path):
+    base = replace(humanoid, meshes=(replace(humanoid.meshes[0], skin=None),))
+    path = tmp_path / "mounts.glb"
+    codec = GltfCodec()
+    codec.write(path, base)
+    loaded = codec.read(path)
+    assert loaded.meshes[0].skin is None
+    assert loaded.skeleton.names == base.skeleton.names
+    np.testing.assert_allclose(loaded.skeleton.rest_local, base.skeleton.rest_local)

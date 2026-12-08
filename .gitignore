@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.test-runs/
 .ruff_cache/
 .import_linter_cache/
 .env
