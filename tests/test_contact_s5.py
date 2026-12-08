@@ -441,6 +441,7 @@ def test_contact_witnesses_do_not_depend_on_broad_phase_order(monkeypatch, conte
 
 
 def test_sagittal_contact_and_reflected_instance_transforms(context, box):
+    pytest.importorskip("open3d")
     base = box()
     lower = box((0.08, -0.09, 0.50), (0.25, 0.27, 0.045), "layer")
     panel = box((0, 0, 0.51), (0.5, 0.36, 0.045))
@@ -471,6 +472,7 @@ def test_sagittal_contact_and_reflected_instance_transforms(context, box):
 
 
 def test_deep_local_contact_stays_oriented_and_bounded(context, box):
+    pytest.importorskip("open3d")
     from rigfit.stages._contact_geometry import Field, _damp_inversions, _inverted_faces, lift
     from rigfit.stages._contact_support import warm_start
     from rigfit.stages.contact_s5 import _elastic
@@ -555,6 +557,7 @@ def test_rigid_audit_rejects_a_misleading_smooth_descent(context, box):
 
 
 def test_separate_mirrored_parts_reuse_a_feasible_reflected_fit(context, box):
+    pytest.importorskip("open3d")
     base = box()
     solve = S5()
     left = box((-0.32, 0, 0.509), (0.2, 0.25, 0.025), "left")
