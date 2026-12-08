@@ -31,9 +31,26 @@ def unit(v):
     return np.divide(a, length, out=np.zeros_like(a), where=length != 0)
 
 
-def edges(faces):
-    e = np.asarray(faces)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
-    return np.unique(np.sort(e, axis=1), axis=0)
+def edges(faces, *, return_counts=False):
+    """Sorted undirected edges, optionally with their triangle incidences."""
+    f = np.asarray(faces)
+    if not f.size:
+        e = np.empty((0, 2), dtype=f.dtype)
+        return (e, np.empty(0, int)) if return_counts else e
+    a, b = f.ravel(), f[:, [1, 2, 0]].ravel()
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    n = int(hi.max()) + 1
+    if lo.min() >= 0 and n <= 2**31:
+        # Sorting packed integers avoids comparison-sorting structured records.
+        key = np.sort(lo.astype(np.int64) * n + hi)
+        first = np.r_[0, np.flatnonzero(key[1:] != key[:-1]) + 1]
+        e = np.column_stack(np.divmod(key[first], n)).astype(f.dtype, copy=False)
+    else:
+        order = np.lexsort((hi, lo))
+        lo, hi = lo[order], hi[order]
+        first = np.r_[0, np.flatnonzero((lo[1:] != lo[:-1]) | (hi[1:] != hi[:-1])) + 1]
+        e = np.column_stack((lo[first], hi[first]))
+    return (e, np.diff(np.r_[first, len(a)])) if return_counts else e
 
 
 def graph(faces, n):

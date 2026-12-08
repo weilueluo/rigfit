@@ -5,7 +5,7 @@ from threading import Lock
 import numpy as np
 from scipy.sparse.csgraph import connected_components
 
-from rigfit.core.topology import graph
+from rigfit.core.topology import edges, graph
 
 _native_state = Lock()
 
@@ -13,8 +13,7 @@ _native_state = Lock()
 def _legal_collapses(faces, n, collapses):
     rings = graph(faces, n)
     neighbors = [set(rings.indices[a:b].tolist()) for a, b in zip(rings.indptr, rings.indptr[1:])]
-    raw = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
-    e, count = np.unique(raw, axis=0, return_counts=True)
+    e, count = edges(faces, return_counts=True)
     pinned = set(e[count != 2].ravel().tolist())
     keep = []
     for a, b in collapses.tolist():
