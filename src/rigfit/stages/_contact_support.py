@@ -2,7 +2,7 @@
 
 import numpy as np
 from scipy import sparse
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.sparse.linalg import factorized
 
 from rigfit.core.topology import edges, unit
@@ -102,13 +102,90 @@ def _support_height(field, p, d, reach, gap, samples=None):
     return height
 
 
+def _height_budget(fiber, length, direction):
+    """Symmetric height differences that keep |fiber + dh * direction| in its band."""
+    parallel = abs(fiber @ direction)
+    squared = np.einsum("ni,ni->n", fiber, fiber)
+    upper = np.maximum(0, (1.25 * length) ** 2 - squared)
+    lower = np.maximum(0, squared - (0.85 * length) ** 2)
+    tiny = np.finfo(float).tiny
+    stretch = upper / np.maximum(tiny, np.sqrt(parallel**2 + upper) + parallel)
+    compress = lower / np.maximum(tiny, parallel + np.sqrt(np.maximum(0, parallel**2 - lower)))
+    return np.minimum.reduce(
+        (0.35 * length, stretch, np.where(parallel**2 < lower, np.inf, compress))
+    )
+
+
+def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
+    """Resolve crossing strips by moving coherent material outward, never back towards rest."""
+    a, b = e.T
+    length = np.linalg.norm(rest[a] - rest[b], axis=1)
+    reach = max(2 * gap, 0.05 * np.ptp(rest, axis=0).max())
+    links = np.vstack((e, walls)) if len(walls) else e
+    tied = np.zeros(len(e), bool)
+    if len(walls):
+        i, j = np.sort(walls, axis=1).T
+        tied = np.isin(a.astype(np.int64) * len(x) + b, i.astype(np.int64) * len(x) + j)
+    hits, nodes, _, _ = field.audit(x, faces, e)
+    for _ in range(3):
+        if not hits:
+            break
+        ids = np.unique(nodes)
+        sd, normal = field.ordered_sample(x)
+        inside = np.maximum(0, -sd)
+        _, labels = connected_components(adjacency[ids][:, ids], directed=False)
+        largest = labels == np.bincount(labels).argmax()
+        all_ids = np.ones(len(ids), bool)
+        samples = [contact_sample(s, x[ids])[:2] for s in field.surfaces]
+        fiber = x[a] - x[b]
+        accepted = False
+        trials = [(all_ids, unit(normal[ids].mean(0)))]
+        if not largest.all():
+            trials.append((largest, unit(normal[ids[largest]].mean(0))))
+        trials.append((all_ids, unit((x[ids] - rest[ids]).mean(0))))
+        for mask, direction in trials:
+            if not direction.any():
+                continue
+            d = np.broadcast_to(direction, (len(ids), 3))
+            height = _support_height(field, x[ids], d, reach, gap, samples)
+            if not height[mask].any():
+                continue
+            budget = _height_budget(fiber, length, direction)
+            budget[tied] = 0  # An explicit lining link may also be an existing rim edge.
+            budget = np.r_[budget, np.zeros(len(walls))]
+            # A saturated edge (and each paired lining) translates as one;
+            # it does not throttle an existing displacement anywhere else.
+            h = _envelope(len(x), links, budget, ids[mask], height[mask])
+            moving = h > 0
+            old = inside[moving]
+            for fraction in (1, 0.5):
+                proposed = x.copy()
+                proposed[moving] += fraction * h[moving, None] * direction
+                depth = np.maximum(0, -field.ordered_sample(proposed[moving])[0])
+                if (
+                    np.count_nonzero(depth) > np.count_nonzero(old)
+                    or depth.max() > old.max() + 2 * gap
+                    or np.linalg.norm(depth) > np.linalg.norm(old) + np.sqrt(len(old)) * gap
+                ):
+                    continue
+                count, next_nodes, _, _ = field.audit(proposed, faces, e)
+                if count < hits:
+                    hits, nodes, x, accepted = count, next_nodes, proposed, True
+                    break
+            if accepted:
+                break
+        if not accepted:
+            break
+    return x
+
+
 def warm_start(field, rest, faces, gap):
     """Choose a low-strain material escape before independently linearizing closest points.
 
     Across a medial axis the nearest two exits can point in opposite directions.
-    Test coherent translations and an anatomical radial field. Propagating the
-    signed depth on the material graph moves nearby folds together and leaves
-    remote regions exactly at rest.
+    Test coherent translations, anatomical radial and surface-normal fields.
+    Propagate local exit depths along the material graph before scoring the
+    resulting pose for clearance, displacement and relative material strain.
     """
     sd, normals = field.ordered_sample(rest)
     need = np.maximum(0, gap - sd)

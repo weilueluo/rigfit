@@ -241,6 +241,36 @@ def test_local_polish_does_not_pull_cleared_cloth_back_inside(context, box):
     np.testing.assert_array_equal(out[far], posed[far])
 
 
+def test_coherent_pressure_carries_a_saturated_edge_without_increasing_its_strain(context, box):
+    from rigfit.core.topology import graph
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages._contact_support import press_witnesses
+
+    cloth = _patch(21, lambda x, y: 0.53 - 0.05 * np.exp(-22 * ((x - 0.5) ** 2 + (y - 0.5) ** 2)))
+    body = box(size=(2, 2, 1))
+    field = Field((body,), context(body, PartSpec("sheet", cloth)).target)
+    rest, faces = cloth.vertices, cloth.faces
+    posed = rest.copy()
+    posed[len(posed) // 2, 0] += 0.09
+    e = edges(faces)
+    out = press_witnesses(field, rest, posed, faces, e, graph(faces, len(posed)), (), 0.002)
+    assert count_crossings(cloth.with_vertices(out), body) < count_crossings(
+        cloth.with_vertices(posed), body
+    )
+    a, b = e.T
+    length, previous, final = (np.linalg.norm(v[a] - v[b], axis=1) for v in (rest, posed, out))
+    assert np.all(final <= np.maximum(1.25 * length, previous) + 1e-12)
+    assert np.all(final >= np.minimum(0.85 * length, previous) - 1e-12)
+    motion = out - posed
+    contrast = np.linalg.norm(motion[a] - motion[b], axis=1)
+    assert contrast.max() > 0.002
+    wall = e[[contrast.argmax()]]
+    tied = press_witnesses(field, rest, posed, faces, e, graph(faces, len(posed)), wall, 0.002)
+    np.testing.assert_allclose(
+        tied[wall[0, 0]] - tied[wall[0, 1]], posed[wall[0, 0]] - posed[wall[0, 1]], atol=1e-12
+    )
+
+
 def test_unresolvable_rigid_contact_cannot_eject_an_attachment(context, box):
     pytest.importorskip("open3d")
     base = box()

@@ -16,7 +16,7 @@ from rigfit.core.types import ContactReport
 from ._contact_geometry import Field, carrier, lift, signed_at, wall_pairs
 from ._contact_proxy import proxy
 from ._contact_rigid import fit_rigid
-from ._contact_support import _strain_limit, warm_start
+from ._contact_support import _strain_limit, press_witnesses, warm_start
 from .contact import S2, _rotations
 
 __all__ = ["S5"]
@@ -225,7 +225,7 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
         if not sweep:
             info["pre_polish_crossings"] = count
         if not (bad.any() or count):
-            break
+            return x
         p = samples.matrix[bad]
         goals = field.support(p @ x, n[bad] * need[bad, None], gap)
         push = p.T @ goals
@@ -283,7 +283,7 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
         active |= (adj @ active.astype(float)) > 0
         x = new
         info["polish_sweeps"] += 1
-    return x
+    return press_witnesses(field, rest, x, faces, samples.e, adj, walls, gap)
 
 
 class S5:
