@@ -1,5 +1,6 @@
 """Raw and augmented-Lagrangian projective contact on welded vertices."""
 
+from dataclasses import replace
 from importlib import import_module
 
 import numpy as np
@@ -82,13 +83,16 @@ class S2:
         mesh = placement.mesh
         surfaces = tuple(Surface(m) for m in ctx.colliders)
         gap, iters = ctx.scale * ctx.config.gap_ratio, ctx.config.contact_iterations
+        initial = _violation(surfaces, mesh.vertices, gap)
+        if initial <= ctx.scale * 1e-6:
+            return ContactReport(mesh, 0, initial, {"converged": True})
         if part.mode in ("rigid", "single_boot", "paired_rigid", "hinge", "socket"):
             out = mesh.vertices.copy()
             error, k = 0.0, 0
             for lo, hi, _ in placement.instances or ((0, len(out), 0),):
                 out[lo:hi], n, res = _rigid_shift(surfaces, out[lo:hi], gap, ctx.scale, iters)
                 k, error = max(k, n), max(error, res)
-            return ContactReport(mesh.with_vertices(out), k, error, {"rigid": True})
+            return ContactReport(replace(mesh, vertices=out), k, error, {"rigid": True})
         w = weld(mesh.vertices, mesh.faces)
         rest, x = w.vertices, w.vertices.copy()
         e = edges(w.faces)
@@ -99,11 +103,12 @@ class S2:
         anchor, stiffness, rho = 0.1, 1.0, 8.0
         lhs = anchor * sparse.eye(n) + stiffness * lap
         dual = np.zeros((len(surfaces), n))
-        best, best_err = x.copy(), _violation(surfaces, x, gap)
+        best, best_err = x.copy(), initial
         step = 0
-        for step in range(1, iters + 1):
+        while step < iters:
             if best_err <= ctx.scale * 1e-6:
                 break
+            step += 1
             rot = _rotations(rest, x, e)
             d = 0.5 * np.einsum("nij,nj->ni", rot[a] + rot[b], rest[a] - rest[b])
             rhs = anchor * rest.copy()

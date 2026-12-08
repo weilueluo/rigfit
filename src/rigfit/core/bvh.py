@@ -124,18 +124,23 @@ class Surface:
 
     def rays(self, origins, directions):
         """Return first nonnegative ray parameters; misses have value +inf."""
+        return self.raycast(origins, directions)[0]
+
+    def raycast(self, origins, directions):
+        """Return first-hit parameters and triangle indices. Misses have face index -1."""
         o = (np.asarray(origins, float).reshape(-1, 3) - self.origin) / self.scale
         d = np.broadcast_to(np.asarray(directions, float), o.shape)
         if not np.isfinite(o).all() or not np.isfinite(d).all() or np.any(~d.any(1)):
             raise ValueError("rays require finite origins and nonzero directions")
         if self.scene is not None and len(o):
             rays = self.tensor(np.column_stack((o, d)).astype("float32"))
-            return (
-                self.scene.cast_rays(rays, nthreads=1)["t_hit"].numpy().astype(float) * self.scale
-            )
+            hit = self.scene.cast_rays(rays, nthreads=1)
+            t = hit["t_hit"].numpy().astype(float) * self.scale
+            return t, np.where(np.isfinite(t), hit["primitive_ids"].numpy().astype(np.int64), -1)
         a, b, c = self.tri.transpose(1, 0, 2)
         ab, ac = b - a, c - a
         out = np.full(len(o), np.inf)
+        faces = np.full(len(o), -1, int)
         for i, (p, r) in enumerate(zip(o, d)):
             h = np.cross(r, ac)
             det = _dot(ab, h)
@@ -143,5 +148,7 @@ class Surface:
             q = np.cross(p - a, ab)
             u, v, t = _dot(p - a, h) / den, q @ r / den, _dot(ac, q) / den
             ok = (det != 0) & (u >= 0) & (v >= 0) & (u + v <= 1) & (t >= 0)
-            out[i] = t[ok].min(initial=np.inf) * self.scale
-        return out
+            if ok.any():
+                k = np.where(ok, t, np.inf).argmin()
+                out[i], faces[i] = t[k] * self.scale, k
+        return out, faces

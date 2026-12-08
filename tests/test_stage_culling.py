@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from rigfit.core.types import FitConfig, Mesh, SkinWeights
+from rigfit.core.types import FitConfig, Material, Mesh, SkinWeights
 from rigfit.stages.culling import C1, C2
 
 
@@ -29,3 +29,17 @@ def test_pose_sweep_retains_faces_exposed_in_motion(box):
     swept = C2().cull(body, [plate], (rest, posed), cfg)
     assert not swept.removed.any()
     np.testing.assert_array_equal(body.faces, original)
+    transparent = replace(
+        plate,
+        materials=(Material({"alphaMode": "BLEND"}),),
+        material_ids=np.zeros(len(plate.faces), int),
+    )
+    assert not C1().cull(body, [transparent], (rest,), cfg).removed.any()
+    back = replace(plate, faces=plate.faces[:, ::-1])
+    assert not C1().cull(body, [back], (rest,), cfg).removed.any()
+    lining = replace(
+        back,
+        materials=(Material({"doubleSided": True}),),
+        material_ids=np.zeros(len(back.faces), int),
+    )
+    np.testing.assert_array_equal(C1().cull(body, [lining], (rest,), cfg).removed, static.removed)

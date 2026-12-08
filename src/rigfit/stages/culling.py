@@ -21,20 +21,33 @@ def _hidden(body, parts, palette, limit):
     v = np.cross(n, u)
     center = t.mean(1)
     hidden = n.any(1)
-    vertices, faces, offset = [], [], 0
+    vertices, faces, sides, offset = [], [], [], 0
     for m in parts:
+        opaque = np.ones(len(m.faces), bool)
+        two_sided = np.zeros(len(m.faces), bool)
+        for i, mat in enumerate(m.materials):
+            two_sided[m.material_ids == i] = mat.double_sided
+            if not mat.opaque:
+                opaque[m.material_ids == i] = False
+        if not opaque.any():
+            continue
         vertices.append(evaluate(m, palette).vertices)
-        faces.append(m.faces + offset)
+        faces.append(m.faces[opaque] + offset)
+        sides.append(two_sided[opaque])
         offset += len(m.vertices)
+    if not faces:
+        return np.zeros(len(body.faces), bool)
     surface = Surface(Mesh(np.vstack(vertices), np.vstack(faces)))
+    two_sided = np.concatenate(sides)
     for origin in (center, *(0.86 * t + 0.14 * center[:, None]).transpose(1, 0, 2)):
         for a, b in ((0, 0), (0.7, 0), (-0.7, 0), (0, 0.7), (0, -0.7)):
             ids = np.flatnonzero(hidden)
             if not len(ids):
                 return hidden
             d = unit(n[ids] + a * u[ids] + b * v[ids])
-            hits = surface.rays(origin[ids] + d * body.extent * 1e-5, d)
-            hidden[ids] &= hits <= limit
+            hits, tri = surface.raycast(origin[ids] + d * body.extent * 1e-5, d)
+            facing = np.einsum("ni,ni->n", surface.normals[tri], d) > 0
+            hidden[ids] &= (hits <= limit) & (two_sided[tri] | facing)
     return hidden
 
 

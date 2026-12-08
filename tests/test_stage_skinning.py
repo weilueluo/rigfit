@@ -62,3 +62,48 @@ def test_rigid_lock_and_chain_socket(context, humanoid, box):
     w = _transfer(W2(), ctx, p, m).mesh.skin.dense(5)
     assert w[0, 0] == 1
     assert w[-1, 2] > 0.99
+
+
+def test_normal_match_boundary_and_inner_wall_copy(context):
+    from rigfit.core.types import Asset, Skeleton, SkinWeights
+
+    vertices = np.array([[-1, -1, 0], [1, -1, 0], [0, 1, 0]], float)
+    joints = np.zeros((3, 4), int)
+    joints[:, 0] = [0, 1, 1]
+    weights = np.zeros((3, 4), float)
+    weights[:, 0] = 1
+    sk = Skeleton(("root", "tip"), [-1, 0], np.stack((np.eye(4), np.eye(4))))
+    base = Asset((Mesh(vertices, [[0, 1, 2]], skin=SkinWeights(joints, weights)),), sk)
+    for angle, expected in [(29, True), (31, False)]:
+        outer = 0.001 * vertices @ so3_exp([np.deg2rad(angle), 0, 0]).T
+        m = Mesh(np.vstack((outer, outer + [0, 0, 0.001])), [[0, 1, 2], [5, 4, 3]])
+        p = PartSpec("lining", m, wall_pairs=((0, 3), (1, 4), (2, 5)))
+        ctx = context(base, p, config=FitConfig(sweep_degrees=0))
+        out = _transfer(W2(), ctx, p, m)
+        assert bool(out.diagnostics["strict_matches"]) is expected
+        np.testing.assert_array_equal(out.mesh.skin.weights[:3], out.mesh.skin.weights[3:])
+
+
+def test_strap_blends_between_named_endpoints(context, humanoid):
+    mesh = Mesh([[0, 0, 0.8], [0.1, 0, 1.2], [0, 0, 1.6]], [[0, 1, 2]])
+    spec = PartSpec("support", mesh, mode="strap", bone_chain=("Hips", "Head"))
+    weights = _transfer(W2(), context(humanoid, spec), spec, mesh).mesh.skin.dense(5)
+    np.testing.assert_allclose(
+        weights, [[1, 0, 0, 0, 0], [0.5, 0, 0.5, 0, 0], [0, 0, 1, 0, 0]], atol=1 / 255
+    )
+
+
+def test_pose_harmonization_translates_whole_plate(context, humanoid, box):
+    p = humanoid.skeleton.rest_local.copy()
+    p[2, 0, 3] += 0.118
+    m = box((0.244, 0, 1.6), (0.04, 0.04, 0.04))
+    part = PartSpec("plate", m, mode="rigid", bone="Hips")
+    ctx = context(humanoid, part, config=FitConfig(poses=(p,)))
+    res = _transfer(W2(), ctx, part, m)
+    row = res.diagnostics["rigid_clearance"]["Hips"]
+    assert row["after"] < row["before"]
+    np.testing.assert_allclose(
+        res.fitted.vertices - m.vertices,
+        np.broadcast_to(row["shift_m"], m.vertices.shape),
+        atol=1e-8,
+    )

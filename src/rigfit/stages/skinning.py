@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from rigfit.core.bvh import Surface
 from rigfit.core.topology import components, cotangent, edges, graph, unit, vertex_normals, weld
 from rigfit.core.transforms import apply, evaluate, lbs
-from rigfit.core.types import SkinResult, SkinWeights
+from rigfit.core.types import Mesh, SkinResult, SkinWeights
 from rigfit.ports.registry import PluginUnavailable
 
 __all__ = ["W0", "W2", "W3", "bind_unpose", "quantize"]
@@ -271,10 +271,22 @@ def _harmonize(ctx, mesh, joints):
         f = np.searchsorted(ids, f)
         e = edges(f)
         x = out[ids]
+        local = Surface(Mesh(x, f))
         samples = []
         for palette, stack in stacks:
             mat = palette[j] @ np.linalg.pinv(ctx.palette[j])
-            samples.append((apply(mat, x), mat[:3, :3], stack))
+            layers = []
+            for s in stack:
+                reverse = np.empty((0, 2, 3))
+                if np.linalg.matrix_rank(mat[:3, :3]) == 3:
+                    vertices = apply(np.linalg.inv(mat), s.mesh.vertices)
+                    seg = vertices[edges(s.mesh.faces)]
+                    intersects = (
+                        (seg.min(1) <= x.max(0) + budget) & (seg.max(1) >= x.min(0) - budget)
+                    ).all(1)
+                    reverse = seg[intersects & np.any(seg[:, 1] != seg[:, 0], axis=1)]
+                layers.append((s, reverse))
+            samples.append((apply(mat, x), mat[:3, :3], layers))
 
         def loss(shift):
             worst = 0.0
@@ -282,14 +294,15 @@ def _harmonize(ctx, mesh, joints):
                 v = xyz + shift @ r.T
                 d = v[e[:, 1]] - v[e[:, 0]]
                 valid = d.any(1)
-                for s in stack:
+                for s, reverse in stack:
                     if np.any(v.min(0) > s.mesh.vertices.max(0)) or np.any(
                         v.max(0) < s.mesh.vertices.min(0)
                     ):
                         continue
                     pen = np.maximum(-s.signed_distance(v), 0).max(initial=0) / ctx.scale
                     hits = s.rays(v[e[valid, 0]], d[valid]) <= 1
-                    worst = max(worst, pen + hits.sum() / max(1, len(e)))
+                    back = local.rays(reverse[:, 0] - shift, reverse[:, 1] - reverse[:, 0]) <= 1
+                    worst = max(worst, pen + (hits.sum() + back.sum()) / max(1, len(e) + len(back)))
             return worst
 
         best = np.zeros(3)
@@ -323,7 +336,8 @@ class W0:
             return SkinResult(mesh, mesh, {"static": True})
         n = len(ctx.skeleton.names)
         head, tail = _bones(ctx)
-        nearest = _nearest_bone(mesh.vertices, head, tail, ctx.target.chain or range(n))
+        pool = ctx.target.chain or ((ctx.target.joint,) if ctx.target.joint is not None else ())
+        nearest = _nearest_bone(mesh.vertices, head, tail, pool or range(n))
         fallback = _one_hot(nearest, n)
         posed_donor = evaluate(ctx.bind_body, ctx.palette)
         surface = Surface(posed_donor)
@@ -349,9 +363,17 @@ class W0:
             np.maximum(w, 0, out=w)
             if part.mode == "chain":
                 w = _chain(ctx, x, w, head, tail, hit)
+            elif part.mode == "strap" and len(ctx.target.chain) >= 2:
+                a, b = ctx.target.chain[0], ctx.target.chain[-1]
+                axis = head[b] - head[a]
+                if not axis.any():
+                    raise ValueError("strap endpoints coincide")
+                u = np.clip((x - head[a]) @ axis / (axis @ axis), 0, 1)
+                w = np.zeros_like(w)
+                w[:, a], w[:, b] = 1 - u, u
             else:
                 distances = _joint_distances(ctx.skeleton)
-                w[distances[nearest] > (2 if ctx.target.chain else 3)] = 0
+                w[distances[nearest] > (2 if pool else 3)] = 0
                 bad = w.sum(1) < 1e-12
                 w[bad] = fallback[bad]
                 w /= w.sum(1, keepdims=True)

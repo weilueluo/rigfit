@@ -260,6 +260,19 @@ def pose_stress(layers, palettes, *, raw_seams=None):
     return {
         "poses": rows,
         "pose_count": len(rows),
+        "worst_sample": max(
+            rows,
+            key=lambda r: (
+                r["raw_crossings"],
+                r["swallowed_components"],
+                r["p99_penetration_mm"],
+                r["max_seam_tear_mm"],
+            ),
+        )["sample"]
+        if rows
+        else None,
+        "worst_seam_tear_mm": max((r["max_seam_tear_mm"] for r in rows), default=None),
+        "worst_inverted_faces": max((r["inverted_faces"] for r in rows), default=None),
         "worst_raw_crossings": max((r["raw_crossings"] for r in rows), default=None),
         "worst_p99_penetration_mm": max((r["p99_penetration_mm"] for r in rows), default=None),
         "all_samples_clear": bool(rows) and all(r["clear_at_sample"] for r in rows),
