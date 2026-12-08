@@ -44,12 +44,16 @@ def calibrate_cardinal(context, view, foreground):
     return replace(view, projection=np.column_stack((scale * rows, offset)), direction=ray)
 
 
-def project_roi(context, projection, shape):
+def project_roi(context, projection, shape, part=None):
     points = context.target.points
     if len(points) > 64:
         lo, hi = np.quantile(points, [0.01, 0.99], axis=0)
         points = points[((points >= lo) & (points <= hi)).all(axis=1)]
     p = np.vstack((points, context.target.center))
+    if part is not None and part.mode in ("deformable", "drape", "wrap", "sleeved", "sleeveless"):
+        width = np.ptp(p @ unit(np.cross(context.up, context.forward)))
+        drop = min(0.20 * context.scale, 0.60 * width)
+        p = np.vstack((p, p - drop * context.up))
     xy = np.unique(p @ projection[:, :3].T + projection[:, 3], axis=0)
     if len(xy) >= 3 and np.linalg.matrix_rank(xy - xy[0]) == 2:
         xy = xy[ConvexHull(xy).vertices]
@@ -123,7 +127,7 @@ class PrecomputedMaskVision:
                 except ValueError as exc:
                     reports[view.name] = {"status": "needs_hint", "reason": str(exc)}
                     continue
-            roi = project_roi(context, view.projection, view.mask.shape)
+            roi = project_roi(context, view.projection, view.mask.shape, part)
             mask, reports[view.name] = gate(view.mask, fg, roi)
             if mask.any():
                 views.append(replace(view, mask=mask))
@@ -175,12 +179,13 @@ class ConceptColorVision:
                 colors = _lab(colors[:: max(1, len(colors) // 2048)])
                 palette = cKDTree(colors)
                 positive = _density(_color_bins(colors))
-        views = []
+        views, partial = [], set()
         for v in part.views:
             if v.image is not None:
                 fg = _foreground(v.image) if v.foreground is None else v.foreground
                 mask = v.mask
                 if mask is None and palette is not None:
+                    partial.add(v.name)
                     mask = np.zeros_like(fg)
                     if v.projection is None:
                         calibration = v.base_foreground if v.base_foreground is not None else fg
@@ -191,7 +196,7 @@ class ConceptColorVision:
                             continue
                     lab = _lab(v.image[fg])
                     candidate = np.ones(len(lab), bool)
-                    roi = project_roi(context, v.projection, fg.shape)
+                    roi = project_roi(context, v.projection, fg.shape, part)
                     outside = ~roi[fg]
                     if outside.sum() >= 12:
                         bins = _color_bins(lab)
@@ -203,10 +208,18 @@ class ConceptColorVision:
                     candidate[candidate] = palette.query(lab[candidate])[0] <= 12
                     mask[fg] = candidate
                 elif mask is None and v.base_foreground is not None:
+                    partial.add(v.name)
                     mask = fg & ~v.base_foreground
                 v = replace(v, foreground=fg, mask=mask, visible_only=True)
             views.append(v)
-        return PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
+        result = PrecomputedMaskVision().observe(context, replace(part, views=tuple(views)))
+        return VisionResult(
+            result.views,
+            {
+                k: {**v, "evidence": "positive support" if k in partial else "silhouette"}
+                for k, v in result.diagnostics.items()
+            },
+        )
 
 
 def _color_bins(lab):

@@ -149,3 +149,66 @@ def test_unordered_region_does_not_invent_an_ik_path(context, humanoid, box):
     p = PartSpec("part", m, mode="tube_ik", bones=("LeftFoot", "RightFoot"))
     placed = P0().place(context(humanoid, p), p, m, VisionResult(()))
     np.testing.assert_allclose(placed.mesh.vertices, transform_mesh(m, placed.transform).vertices)
+
+
+def test_arch_is_supported_by_its_ceiling_not_its_flaps():
+    from rigfit.core.bvh import Surface
+    from rigfit.stages._placement_geometry import contact_level
+
+    m = _arch(np.pi)
+    center = (m.vertices.min(0) + m.vertices.max(0)) / 2
+    h = contact_level(Surface(m), center, np.array([0, 0, 1.0]), m.vertices - center)
+    assert center[2] + h == pytest.approx(0.5, abs=0.012)
+
+
+def test_long_enclosure_stays_coaxial_and_collar_remains_at_attachment(context, box):
+    from rigfit import Asset, Skeleton
+
+    target = box((0, 0, 0.6), (0.45, 0.38, 0.28))
+    local = np.stack((np.eye(4), np.eye(4)))
+    local[0, 2, 3], local[1, 2, 3] = 0.49, 0.22
+    asset = Asset((target,), Skeleton(("joint", "tip"), [-1, 0], local))
+    raw = transform_mesh(_arch(2 * np.pi), np.diag([1, 2.8, 1, 1]))
+    p = PartSpec("part", raw, mode="drape", bones=("joint", "tip"))
+    ctx = context(asset, p)
+    out = P0().place(ctx, p, raw, VisionResult(()))
+    v = out.mesh.vertices
+    assert out.diagnostics["minimum_scale"] > 0
+    np.testing.assert_allclose((v.min(0) + v.max(0))[:2], 0, atol=1e-8)
+    assert np.ptp(v[:, 2]) > 2 * np.ptp(target.vertices[:, 2])
+    assert np.quantile(v[:, 2], 0.90) == pytest.approx(target.vertices[:, 2].max(), abs=0.03)
+
+
+def test_positive_color_evidence_resolves_yaw_inside_its_anatomical_trust_region(context, box):
+    from rigfit.core.bvh import Surface
+    from rigfit.core.transforms import apply
+
+    raw = join_meshes((box(size=(0.12, 0.12, 0.38)), box((0.12, 0, 0.14), (0.21, 0.1, 0.08))))
+    anchor = (0, -0.35, 0.05)
+    part = PartSpec("part", raw, mode="rigid", anchor=anchor, enclose=False)
+    ctx = context(box(size=(0.65, 0.4, 0.6)), part)
+    ctx = replace(
+        ctx, target=Target(np.array(anchor), box(anchor, (0.4, 0.2, 0.4)).vertices, ctx.up)
+    )
+    old = P0().place(ctx, part, raw, VisionResult(()))
+    pivot = (raw.vertices.max(0) + raw.vertices.min(0)) / 2
+    center = apply(old.transform, pivot)
+    yaw = so3_exp(np.pi * ctx.up)
+    expected = raw.with_vertices((old.mesh.vertices - center) @ yaw.T + center)
+    body, surface = Surface(ctx.body), Surface(expected)
+    yy, xx = np.indices((64, 64))
+    views = []
+    for name, ray in (("front", -ctx.forward), ("left", np.cross(ctx.up, ctx.forward))):
+        rows = np.stack((unit(np.cross(ray, ctx.up)), -ctx.up))
+        mat = np.column_stack((64 * rows, 31.5 - 64 * (rows @ center)))
+        origins = center + np.column_stack((xx.ravel() - 31.5, yy.ravel() - 31.5)) @ rows / 64 - ray
+        depth = surface.rays(origins, ray)
+        mask = (np.isfinite(depth) & (depth < body.rays(origins, ray))).reshape(64, 64)
+        mask[::3] = False  # The exemplar may cover only some material colors.
+        views.append(View(name=name, projection=mat, direction=ray, mask=mask, visible_only=True))
+    obs = VisionResult(tuple(views), {v.name: {"evidence": "positive support"} for v in views})
+    result = P3().place(ctx, replace(part, views=tuple(views)), raw, obs)
+    assert result.diagnostics["registration"] == "refined"
+    assert abs(result.diagnostics["yaw_degrees"]) == 180
+    assert max(result.diagnostics["color_coverage"]) > 0.9
+    assert np.linalg.norm(apply(result.transform, pivot) - center) < 0.09
