@@ -382,6 +382,7 @@ class FastWindingNumber:
         v = (v - self.origin) / self.scale
         self.tri = v[f]
         self.degree = self.tree = self.local = None
+        self._closed = self._alternate = None
         self.chart_args = None
         if len(f) <= 24:
             return
@@ -392,7 +393,9 @@ class FastWindingNumber:
             # W(S) = degree(S - cap) + W(cap). Exact algebraic cancellation
             # of interior solid angles is much faster than approximating smooth
             # tessellated bodies face-by-face. No manifold assumption.
-            self.degree = _Degree(v, np.vstack((f, caps[:, ::-1])))
+            closed = np.vstack((f, caps[:, ::-1]))
+            self.degree = _Degree(v, closed)
+            self._closed = v, closed
             if len(caps):
                 self.tree = _DipoleTree(v[caps], beta)
                 if 16 <= len(caps) <= 512:
@@ -422,6 +425,24 @@ class FastWindingNumber:
             if self.tree is not None:
                 out += self.tree(q)
         ambiguous = ~np.isfinite(out) | (abs(out - 0.5) <= (0.0008 if self.local else 0.00025))
+        if self.degree is not None and ambiguous.any():
+            # The correction near 1/2 only needs *boundary caps*, not every
+            # triangle. Re-evaluate a degenerate projected ray in a second
+            # right-handed chart without perturbing the query coordinates.
+            ids = np.flatnonzero(ambiguous)
+            degree = self.degree(q[ids])
+            bad = ~np.isfinite(degree)
+            if bad.any():
+                if self._alternate is None:
+                    vertices, closed = self._closed
+                    self._alternate = _Degree(vertices[:, [1, 2, 0]], closed)
+                degree[bad] = self._alternate(q[ids[bad]][:, [1, 2, 0]])
+            good = np.isfinite(degree)
+            use = ids[good]
+            out[use] = degree[good]
+            if self.tree is not None and len(use):
+                out[use] += _direct(self.tree.tri, q[use])
+            ambiguous[use] = False
         if ambiguous.any():
             out[ambiguous] = _direct(self.tri, q[ambiguous])
         return out

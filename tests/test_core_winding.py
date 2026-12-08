@@ -15,6 +15,23 @@ def test_closed_open_and_nested_degree(cylinder):
     assert FastWindingNumber(m.vertices, np.vstack((m.faces, m.faces)))([[0, 0, 0]])[0] == 2
 
 
+def test_boundary_threshold_and_shared_projected_ray(cylinder):
+    m = cylinder()
+    # The boundary correction of an open disk approaches ±1/2 on its two sides.
+    top = m.faces[(m.vertices[m.faces, 2] == m.vertices[:, 2].max()).all(1)]
+    p = m.vertices[top[0]].mean(0) + [[0, 0, 1e-7], [0, 0, -1e-7]]
+    np.testing.assert_allclose(
+        FastWindingNumber(m.vertices, top)(p), exact_winding_number(m.vertices, top, p), atol=1e-10
+    )
+    direction = np.array([-0.312731, 0.187193, 1.0])
+    q = m.vertices[::3] - 0.3 * direction
+    np.testing.assert_allclose(
+        FastWindingNumber(m.vertices, m.faces)(q),
+        exact_winding_number(m.vertices, m.faces, q),
+        atol=1e-10,
+    )
+
+
 @pytest.mark.parametrize("backend", ["scipy", "auto"])
 def test_distance_rays_and_large_translation(box, backend):
     mesh = box(center=(1e8, -1e8, 1e8))
