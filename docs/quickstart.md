@@ -16,7 +16,7 @@ From a local checkout:
 python -m pip install -e ".[contact]"
 ```
 
-Without `[contact]`, `rigfit` runs on NumPy, SciPy, Pillow, and trimesh and falls back from `S5` to `S2`.
+Without `[contact]`, `rigfit` runs on NumPy, SciPy, Pillow, and trimesh and falls back from `S5` to `S2`. On headless Linux containers, Open3D's wheel also expects `libegl1`, `libgl1`, and `libgomp1` (`sudo apt-get install -y libegl1 libgl1 libgomp1`).
 
 ## 2. Write an assembly manifest
 
