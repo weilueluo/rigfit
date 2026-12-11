@@ -132,6 +132,21 @@ def test_build_assemble_command_and_validation(tmp_path):
     assert "--critic" not in cmd_default
     assert cmd_default[cmd_default.index("--device") + 1] == "cuda"
 
+    cmd_parts = runner.build_assemble_command(
+        py,
+        scene,
+        out_root,
+        options=runner.AssembleOptions(
+            device="cuda",
+            output_mode="parts",
+            part_frame="world",
+        ),
+    )
+    assert "--output-mode" in cmd_parts
+    assert cmd_parts[cmd_parts.index("--output-mode") + 1] == "parts"
+    assert "--part-frame" in cmd_parts
+    assert cmd_parts[cmd_parts.index("--part-frame") + 1] == "world"
+
     with pytest.raises(ValueError, match="Device"):
         runner.build_assemble_command(
             py,
@@ -139,6 +154,84 @@ def test_build_assemble_command_and_validation(tmp_path):
             out_root,
             options=runner.AssembleOptions(device="   "),
         )
+
+    with pytest.raises(ValueError, match="output_mode"):
+        runner.build_assemble_command(
+            py,
+            scene,
+            out_root,
+            options=runner.AssembleOptions(output_mode="invalid"),
+        )
+
+
+def test_parse_report_separated_parts_and_gltf_to_blender_matrix(tmp_path):
+    out_dir = tmp_path / "rigfit_out" / "hero"
+    parts_dir = out_dir / "parts"
+    parts_dir.mkdir(parents=True)
+    (out_dir / "base.glb").write_bytes(b"glTF-base")
+    (parts_dir / "helmet.glb").write_bytes(b"glTF-helmet")
+
+    # 90 deg rotation around +Y in glTF (+Z -> +X) + translation (0.1, 1.5, -0.2)
+    m_gltf = [
+        [0.0, 0.0, 1.0, 0.1],
+        [0.0, 1.0, 0.0, 1.5],
+        [-1.0, 0.0, 0.0, -0.2],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    manifest = out_dir / "assembly.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "scene": "hero",
+                "part_frame": "local",
+                "base": {"file": "base.glb"},
+                "parts": [
+                    {
+                        "name": "helmet",
+                        "file": "parts/helmet.glb",
+                        "matrix_4x4": m_gltf,
+                        "kinematic_class": "rigid",
+                        "deformed": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = out_dir / "report.json"
+    report.write_text(
+        json.dumps(
+            {
+                "pair": "hero",
+                "output_mode": "parts",
+                "part_frame": "local",
+                "glb": None,
+                "assembly_manifest": str(manifest),
+                "part_files": {"helmet": str(parts_dir / "helmet.glb")},
+                "total_s": 8.0,
+                "crossings_before": 5,
+                "crossings_after": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = runner.parse_report(report)
+    assert summary.output_mode == "parts"
+    assert summary.output_glb is None
+    assert summary.assembly_manifest == manifest.resolve()
+    assert summary.part_count == 1
+
+    loaded = runner.load_assembly_manifest(manifest)
+    assert loaded["base"]["resolved_file"] == (out_dir / "base.glb").resolve()
+    assert len(loaded["parts"]) == 1
+    m_b = loaded["parts"][0]["blender_matrix"]
+    # Expected Blender matrix: +90 deg around +Z (-Y -> +X), translation (0.1, +0.2, 1.5)
+    assert m_b[0] == pytest.approx((0.0, -1.0, 0.0, 0.1))
+    assert m_b[1] == pytest.approx((1.0, 0.0, 0.0, 0.2))
+    assert m_b[2] == pytest.approx((0.0, 0.0, 1.0, 1.5))
+    assert m_b[3] == pytest.approx((0.0, 0.0, 0.0, 1.0))
 
 
 def test_parse_report(tmp_path):

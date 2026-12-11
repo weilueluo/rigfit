@@ -17,6 +17,8 @@ CARDINAL_VIEWS = ("front", "left", "back", "right")
 SCAN_EXTENSIONS = (".glb", ".obj")
 MESH_EXTENSIONS = (".glb", ".gltf", ".obj", ".ply", ".stl")
 DEVICES = ["cuda", "cpu"]
+OUTPUT_MODES = ["assembled", "parts", "both"]
+PART_FRAMES = ["local", "world"]
 
 _INSTALL_HINT = (
     "RigFit GPU dependencies (torch, transformers, warp-lang, nvdiffrast) are not installed. "
@@ -296,6 +298,8 @@ class RigFitAssemble:
                 "back_image": ("IMAGE",),
                 "right_image": ("IMAGE",),
                 "output_dir": ("STRING", {"default": "", "multiline": False}),
+                "output_mode": (OUTPUT_MODES, {"default": "assembled"}),
+                "part_frame": (PART_FRAMES, {"default": "local"}),
                 "skip_deform": ("BOOLEAN", {"default": False}),
                 "device": (DEVICES, {"default": "cuda"}),
             },
@@ -310,6 +314,8 @@ class RigFitAssemble:
         back_image: Any = None,
         right_image: Any = None,
         output_dir: str = "",
+        output_mode: str = "assembled",
+        part_frame: str = "local",
         skip_deform: bool = False,
         device: str = "cuda",
     ) -> tuple[str, Any, str]:
@@ -351,12 +357,21 @@ class RigFitAssemble:
                 out_dir=out_root,
                 n_stage5_steps=0 if skip_deform else 130,
                 device=device,
+                output_mode=output_mode,
+                part_frame=part_frame,
             )
         finally:
             shutil.rmtree(staging_root, ignore_errors=True)
 
         report_dict = dict(report) if isinstance(report, dict) else {}
-        glb_path = str(report_dict.get("glb") or (out_root / f"{scene_name}_assembled.glb"))
+        if output_mode == "parts":
+            primary_path = str(
+                report_dict.get("assembly_manifest") or (out_root / "assembly.json")
+            )
+        else:
+            primary_path = str(
+                report_dict.get("glb") or (out_root / f"{scene_name}_assembled.glb")
+            )
 
         preview_candidates = [
             Path(report_dict["preview"]) if report_dict.get("preview") else None,
@@ -374,13 +389,15 @@ class RigFitAssemble:
 
         metrics_payload = {
             **report_dict,
-            "glb": glb_path,
+            "glb": report_dict.get("glb"),
+            "output_mode": output_mode,
+            "part_frame": part_frame if output_mode in ("parts", "both") else None,
             "skip_deform": bool(skip_deform),
             "device": device,
             "part_count": len(part_paths),
         }
         metrics_json = json.dumps(metrics_payload, indent=2, default=_json_default)
-        return (glb_path, preview_image, metrics_json)
+        return (primary_path, preview_image, metrics_json)
 
 
 class RigFitScanMeshFolder:

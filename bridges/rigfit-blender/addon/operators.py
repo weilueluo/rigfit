@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import bpy
+from mathutils import Matrix
 
 from . import runner
 
@@ -182,6 +183,34 @@ def _import_glb_into_output_collection(context, glb_path: Path) -> list:
     return imported
 
 
+def _import_separated_assembly_into_output_collection(context, manifest_path: Path) -> list:
+    manifest = runner.load_assembly_manifest(manifest_path)
+    all_imported: list = []
+
+    all_imported.extend(
+        _import_glb_into_output_collection(context, manifest["base"]["resolved_file"])
+    )
+
+    for part in manifest["parts"]:
+        imported = _import_glb_into_output_collection(context, part["resolved_file"])
+        roots = [obj for obj in imported if obj.parent is None or obj.parent not in imported]
+        mat_blender = Matrix(part["blender_matrix"])
+        for root in roots:
+            root.matrix_world = mat_blender @ root.matrix_world
+            root["rigfit_part_name"] = str(part.get("name", root.name))
+            root["rigfit_kinematic_class"] = str(part.get("kinematic_class", "rigid"))
+            root["rigfit_attachment_mode"] = str(part.get("attachment_mode", "surface_contact"))
+            root["rigfit_deformed"] = bool(part.get("deformed", False))
+            root["rigfit_layer_index"] = int(part.get("layer_index", 0))
+            if part.get("mirror_of"):
+                root["rigfit_mirror_of"] = str(part["mirror_of"])
+        if len(roots) == 1 and part.get("name"):
+            roots[0].name = str(part["name"])
+        all_imported.extend(imported)
+
+    return all_imported
+
+
 def _store_summary(props, summary: runner.AssemblySummary) -> None:
     props.last_status = summary.status
     props.last_summary = summary.summary_text
@@ -194,7 +223,8 @@ def _store_summary(props, summary: runner.AssemblySummary) -> None:
     props.last_duration_s = (
         summary.duration_s if summary.duration_s is not None else -1.0
     )
-    props.last_output_path = str(summary.output_glb) if summary.output_glb else ""
+    primary_out = summary.assembly_manifest or summary.output_glb
+    props.last_output_path = str(primary_out) if primary_out else ""
 
 
 class RIGFIT_OT_check_env(bpy.types.Operator):
@@ -288,6 +318,8 @@ class RIGFIT_OT_assemble(bpy.types.Operator):
                 opts = runner.AssembleOptions(
                     device=props.device,
                     critic=props.run_critic,
+                    output_mode=props.output_mode,
+                    part_frame=props.part_frame,
                 )
                 scene_name = runner.sanitize_name(base_objects[0].name, fallback="scene")
                 summary = runner.run_assemble(
@@ -303,20 +335,30 @@ class RIGFIT_OT_assemble(bpy.types.Operator):
 
                 _store_summary(props, summary)
 
-                if summary.output_glb is not None and summary.output_glb.is_file():
+                imported: list = []
+                if (
+                    props.output_mode in ("parts", "both")
+                    and summary.assembly_manifest is not None
+                    and summary.assembly_manifest.is_file()
+                ):
+                    imported = _import_separated_assembly_into_output_collection(
+                        context, summary.assembly_manifest
+                    )
+                elif summary.output_glb is not None and summary.output_glb.is_file():
                     imported = _import_glb_into_output_collection(context, summary.output_glb)
-                    if imported:
-                        for obj in context.view_layer.objects:
-                            obj.select_set(False)
-                        for obj in imported:
-                            if obj.name in context.view_layer.objects:
-                                obj.select_set(True)
-                        if imported[0].name in context.view_layer.objects:
-                            context.view_layer.objects.active = imported[0]
-                    self.report({"INFO"}, summary.summary_text)
-                    return {"FINISHED"}
+                else:
+                    raise RuntimeError("RigFit finished without producing an importable output.")
 
-                raise RuntimeError("RigFit finished without producing an output GLB.")
+                if imported:
+                    for obj in context.view_layer.objects:
+                        obj.select_set(False)
+                    for obj in imported:
+                        if obj.name in context.view_layer.objects:
+                            obj.select_set(True)
+                    if imported[0].name in context.view_layer.objects:
+                        context.view_layer.objects.active = imported[0]
+                self.report({"INFO"}, summary.summary_text)
+                return {"FINISHED"}
         except Exception as exc:
             props.last_status = "error"
             props.last_summary = str(exc)

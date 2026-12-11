@@ -59,14 +59,21 @@ my_character/
 ```bash
 export GEMINI_API_KEY="your-key"
 
-# Assemble one or more scenes
+# Assemble one or more scenes (default: single merged GLB)
 rigfit assemble my_character --out rigfit_out
+
+# Export separated fitted part GLBs + assembly.json placement manifest
+rigfit assemble my_character --out rigfit_out --output-mode parts
+
+# Export both the merged GLB and separated parts (optionally in baked world space)
+rigfit assemble my_character --out rigfit_out --output-mode both --part-frame local
 
 # Optional: run Stage 6 VLM visual critic after assembly
 rigfit assemble my_character --out rigfit_out --critic
 
-# Inspect any GLB/OBJ mesh (mesh counts, rig joints, animations)
+# Inspect any GLB/OBJ mesh or a RigFit assembly.json manifest
 rigfit inspect rigfit_out/my_character/my_character_assembled.glb
+rigfit inspect rigfit_out/my_character/assembly.json
 ```
 
 ### Outputs
@@ -75,23 +82,37 @@ Each scene writes to `<out>/<scene_name>/`:
 
 | File | Description |
 |---|---|
-| `<scene_name>_assembled.glb` | Final modular GLB with base mesh (original skeleton preserved) + all fitted parts |
+| `<scene_name>_assembled.glb` | Final modular GLB with base mesh (original skeleton preserved) + all fitted parts (`--output-mode assembled\|both`) |
+| `base.glb` | Original base mesh copied verbatim with skeleton & animations intact (`--output-mode parts\|both`) |
+| `parts/<name>.glb` | One fitted GLB per part (including `<name>_mirror.glb` twins) with scale, handedness, and Stage 5 contact deformation baked in |
+| `assembly.json` | glTF 2.0 (`+Y` up, `+Z` forward, right-handed, metres) placement manifest with exact proper `SE(3)` transforms (`position`, `rotation_quat_xyzw`, `scale`, `matrix_4x4`), bounds, layer order, and kinematic metadata |
 | `stage5_final.png` | 4-view turnaround proof render comparing concept vs. assembled 3D result |
-| `report.json` | Stage timings, exact before/after triangle crossings, layer DAG, and optional critic scores |
+| `report.json` | Stage timings, exact before/after triangle crossings, layer DAG, output paths, and optional critic scores |
+
+#### Separated Part Frame (`--part-frame`)
+
+- **`local` (default):** Each `parts/<name>.glb` is centered at `(0, 0, 0)` in its local rigid frame; `assembly.json` stores the exact proper `SE(3)` transform (`scale = [1, 1, 1]`, `det(R) = +1`) to place it onto `base.glb`.
+- **`world`:** Each `parts/<name>.glb` stores final base-aligned world vertices directly; `assembly.json` records identity placement transforms alongside `world_pivot` and `world_orientation_quat_xyzw`.
 
 ## 5. Run from Python
 
 ```python
-from rigfit import assemble_scene
+from rigfit import assemble_scene, load_separated_assembly
 
 report = assemble_scene(
     scene_dir="my_character",
     out_dir="rigfit_out/my_character",
+    output_mode="both",   # "assembled" | "parts" | "both"
+    part_frame="local",   # "local" | "world"
     run_critic=False,
     device="cuda",
 )
 print("GLB:", report["glb"])
+print("Manifest:", report["assembly_manifest"])
 print("Crossings:", report["crossings_before"], "->", report["crossings_after"])
+
+# Reconstruct a separated export back into one world-space Asset (CPU-only)
+asset, manifest = load_separated_assembly(report["assembly_manifest"])
 ```
 
 To process a batch of scenes while reusing the DINOv2 model and `nvdiffrast` context across runs:

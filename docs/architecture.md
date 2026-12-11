@@ -41,11 +41,11 @@ Jointly refines all part transforms via differentiable silhouette, depth, and la
 - Bounded anisotropic scaling on hollow draped shells.
 - Deterministic Quality Gate checking tube-limb alignment and silhouette IoU, with automatic exclusion re-seeding and best-iterate rollback.
 
-### Stage 5 — Rigid-Preserving Contact Fitting & GLB Export (`deform.py`, `vol_cage.py`, `warp_bvh.py`, `crossings.py`)
+### Stage 5 — Rigid-Preserving Contact Fitting & Export (`deform.py`, `export.py`, `vol_cage.py`, `warp_bvh.py`, `crossings.py`)
 Resolves mesh-to-mesh intersections without crushing hard-surface geometry:
 - **Rigid parts:** Preserves exact rigid shape via symmetric `Sim(3)` micro-clearance against Warp GPU BVH signed distances.
 - **Hollow draped shells:** Adapts only colliding regions via a rest-anchored volumetric B-spline cage (`vol_cage.py`) followed by localized C++ `ipctk` exact edge/triangle crossing polish (`crossings.py`).
-- **Export:** Denormalizes every fitted part back to world space and writes a Khronos-validated modular `.glb` preserving the original base skeleton, inverse-bind matrices, and PBR materials.
+- **Export (`export.py`, pure-Python CPU-safe):** Denormalizes every fitted part back to world space and writes either a single Khronos-validated modular `.glb` (`--output-mode assembled`), separated `base.glb` + `parts/<name>.glb` files with a glTF 2.0 `SE(3)` placement manifest `assembly.json` (`--output-mode parts`, supporting `--part-frame local|world`), or both (`--output-mode both`), preserving the original base skeleton, inverse-bind matrices, animations, and PBR materials.
 
 ### Optional Stage 6 — VLM Visual Critic (`critic.py`)
 Enabled with `--critic`: renders the assembled turnaround and inspects per-part chirality and orientation, triggering targeted re-solve passes only when a repair strictly improves the critique score.

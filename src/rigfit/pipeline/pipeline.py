@@ -20,8 +20,18 @@ from rigfit.pipeline.common import (
     unit,
 )
 from rigfit.pipeline.critic import critique_assembly_stage6
-from rigfit.pipeline.deform import deform_contact_stage5, export_assembled_glb
+from rigfit.pipeline.deform import deform_contact_stage5
 from rigfit.pipeline.dino import TorchDinoExtractor
+from rigfit.pipeline.export import (
+    VALID_OUTPUT_MODES,
+    VALID_PART_FRAMES,
+    OutputMode,
+    PartExportInfo,
+    PartFrame,
+    export_assembled_glb,
+    export_separated_parts,
+    mirror_proper_rotation,
+)
 from rigfit.pipeline.grounding import ground_parts_multiview
 from rigfit.pipeline.solve_pose import (
     _detect_tube_axis,
@@ -143,8 +153,15 @@ def _assemble_scene_impl(
     run_critic: bool = False,
     allow_repair: bool = False,
     device: str = "cuda",
+    output_mode: OutputMode = "assembled",
+    part_frame: PartFrame = "local",
 ) -> dict:
     """Run Stages 1-5 (+ deterministic Quality Gate & optional Stage 6 critic) on one scene directory."""
+    if output_mode not in VALID_OUTPUT_MODES:
+        raise ValueError(f"Invalid output_mode {output_mode!r}; expected one of {VALID_OUTPUT_MODES}")
+    if part_frame not in VALID_PART_FRAMES:
+        raise ValueError(f"Invalid part_frame {part_frame!r}; expected one of {VALID_PART_FRAMES}")
+
     t_total = time.perf_counter()
     pdir = Path(scene_dir)
     odir = Path(out_dir)
@@ -177,11 +194,13 @@ def _assemble_scene_impl(
     print(f"  [Stage 2] Grounded {len(gr.part_order)} parts (layer_edges={gr.layer_edges}) in {t_s2:.2f}s", flush=True)
 
     # Disjoint bilateral-pair splitting when a single part GLB packs two mirrored halves
+    split_bilateral_parts: set[str] = set()
     for pname in gr.part_order:
         if gr.parts[pname].instance_count == 2 and pname in parts_gpu:
             half_m = split_disjoint_bilateral_pair(parts_gpu[pname].mesh, parts_gpu[pname])
             if half_m is not None:
                 parts_gpu[pname] = build_gpu_mesh(half_m, pname, center=True, device=device)
+                split_bilateral_parts.add(pname)
                 print(
                     f"  [Stage 2->3] Split disjoint bilateral pair '{pname}' -> single half "
                     f"({len(half_m.faces)} tris) for independent scale + mirror spacing",
@@ -261,14 +280,79 @@ def _assemble_scene_impl(
                     )
 
     final_world_meshes = [scene_norm.denormalize_mesh(m) for m in def_res.meshes]
-    glb_path = export_assembled_glb(
-        base_m_orig, final_world_meshes, odir / f"{pdir.name}_assembled.glb", skeleton=base_asset.skeleton
-    )
+    glb_path: Path | None = None
+    if output_mode in ("assembled", "both"):
+        glb_path = export_assembled_glb(
+            base_m_orig,
+            final_world_meshes,
+            odir / f"{pdir.name}_assembled.glb",
+            skeleton=base_asset.skeleton,
+            animations=base_asset.animations,
+        )
+
+    sep_out: dict | None = None
+    if output_mode in ("parts", "both"):
+        mirror_map = mirror_map_from_poses(poses)
+        part_export_info: dict[str, PartExportInfo] = {}
+        for m in final_world_meshes:
+            src_name = mirror_map.get(m.name, m.name)
+            pose = poses.get(src_name)
+            dinfo = def_res.part_info.get(m.name)
+            rot_sol = None
+            if pose is not None:
+                rot_sol = (
+                    mirror_proper_rotation(pose.rot, side_u)
+                    if m.name in mirror_map
+                    else np.asarray(pose.rot, dtype=np.float64)
+                )
+            shift_norm = np.asarray(dinfo.rigid_fit_shift, dtype=np.float64) if dinfo else np.zeros(3)
+            shift_world = shift_norm * float(scene_norm.scale)
+            part_export_info[m.name] = PartExportInfo(
+                source_part=f"{src_name}.glb",
+                mirror_of=mirror_map.get(m.name),
+                kinematic_class=dinfo.kinematic_class if dinfo else "rigid",
+                attachment_mode=dinfo.attachment_mode if dinfo else "surface_contact",
+                deformed=bool(dinfo.deformed) if dinfo else False,
+                rotation_solver=rot_sol,
+                stage4_scale=tuple(float(s) for s in pose.scale) if pose is not None else None,
+                flip_raw_x=bool(pose.flip_raw_x) if pose is not None else False,
+                split_bilateral=src_name in split_bilateral_parts,
+                stage5r_scale=float(dinfo.rigid_fit_scale) if dinfo else 1.0,
+                stage5r_shift_solver_m=(
+                    float(shift_world[0]),
+                    float(shift_world[1]),
+                    float(shift_world[2]),
+                ),
+            )
+        sep_out = export_separated_parts(
+            base_m_orig,
+            final_world_meshes,
+            odir,
+            scene_name=pdir.name,
+            part_frame=part_frame,
+            skeleton=base_asset.skeleton,
+            animations=base_asset.animations,
+            base_source_path=pdir / "base.glb",
+            base_asset=base_asset,
+            part_info=part_export_info,
+            layer_edges=gr.layer_edges,
+            side_axis=side_u,
+        )
+
     total_s = time.perf_counter() - t_total
 
     report = {
         "pair": pdir.name,
-        "glb": str(glb_path),
+        "output_mode": output_mode,
+        "part_frame": part_frame if sep_out is not None else None,
+        "glb": str(glb_path) if glb_path is not None else None,
+        "assembly_manifest": str(sep_out["manifest_path"]) if sep_out is not None else None,
+        "parts_dir": str(sep_out["parts_dir"]) if sep_out is not None else None,
+        "part_files": (
+            {k: str(v) for k, v in sep_out["part_files"].items()}
+            if sep_out is not None
+            else None
+        ),
         "total_s": round(total_s, 2),
         "stage1_s": round(t_s1, 2),
         "stage2_s": round(t_s2, 2),
@@ -286,9 +370,16 @@ def _assemble_scene_impl(
         } if critic else None,
     }
     (odir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    out_label = (
+        f"{glb_path.name} + {sep_out['manifest_path'].name}"
+        if glb_path is not None and sep_out is not None
+        else glb_path.name
+        if glb_path is not None
+        else sep_out["manifest_path"].name
+    )
     print(
         f"  [DONE] {pdir.name}: crossings {def_res.total_before}->{def_res.total_after}, "
-        f"total={total_s:.1f}s -> {glb_path.name}",
+        f"total={total_s:.1f}s -> {out_label}",
         flush=True,
     )
     return report
@@ -304,6 +395,8 @@ def assemble_scene(
     run_critic: bool = False,
     allow_repair: bool = False,
     device: str = "cuda",
+    output_mode: OutputMode = "assembled",
+    part_frame: PartFrame = "local",
 ) -> dict:
     """Run Stages 1-5 (+ deterministic Quality Gate & optional Stage 6 critic) with clean GPU teardown."""
     try:
@@ -312,6 +405,7 @@ def assemble_scene(
             extractor=extractor, ren=ren,
             n_stage4_steps=n_stage4_steps, n_stage5_steps=n_stage5_steps,
             run_critic=run_critic, allow_repair=allow_repair, device=device,
+            output_mode=output_mode, part_frame=part_frame,
         )
     finally:
         gc.collect()

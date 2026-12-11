@@ -22,13 +22,13 @@ This creates and validates `bridges/rigfit-blender/dist/rigfit_blender_addon.zip
 
 1. Open the 3D Viewport sidebar (`N`) → **RigFit** tab.
 2. Pick a **Base** object (Mesh or Armature) and a **Parts** collection (or select part meshes directly in the viewport).
-3. Point **Concept Views** to a folder containing turnaround PNGs (`front.png`, `left.png`, `back.png`, `right.png`) and click **Assemble**.
+3. Point **Concept Views** to a folder containing turnaround PNGs (`front.png`, `left.png`, `back.png`, `right.png`), choose **Output** (`Assembled GLB`, `Separated Parts`, or `Both`), and click **Assemble**.
 
-The add-on exports GLBs, runs `rigfit assemble` in an isolated subprocess, imports the assembled GLB into the **`RigFit_Output`** collection, and displays crossing/timing metrics in the panel.
+The add-on exports GLBs, runs `rigfit assemble` in an isolated subprocess, imports either the assembled GLB or the separated `assembly.json` (placing each part GLB at its exact `SE(3)` transform with `rigfit_*` custom properties) into the **`RigFit_Output`** collection, and displays crossing/timing metrics in the panel.
 
 ## Headless CLI Bridge
 
-For scripted headless GLB import/export (`blender -b scene.blend --python bridges/rigfit-blender/rigfit_blender/bridge.py -- export base.glb`), the standalone `rigfit_blender` helper module remains available.
+For scripted headless GLB or `assembly.json` import/export (`blender -b scene.blend --python bridges/rigfit-blender/rigfit_blender/bridge.py -- import-assembly out/assembly.json`), the standalone `rigfit_blender` helper module remains available.
 
 ## License Isolation
 

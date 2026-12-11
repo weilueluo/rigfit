@@ -87,6 +87,25 @@ if bpy is not None:
             ),
             default="cuda",
         )
+        output_mode: bpy.props.EnumProperty(
+            name="Output Mode",
+            description="Export one merged GLB, separated part GLBs + assembly.json, or both",
+            items=(
+                ("assembled", "Assembled GLB", "Single merged GLB containing base and all parts"),
+                ("parts", "Separated Parts", "Individual fitted part GLBs + assembly.json placement manifest"),
+                ("both", "Both", "Write both the assembled GLB and separated part GLBs + assembly.json"),
+            ),
+            default="assembled",
+        )
+        part_frame: bpy.props.EnumProperty(
+            name="Part Frame",
+            description="Vertex frame for separated part GLBs",
+            items=(
+                ("local", "Local Origin + Transform", "Center each part at its origin and place via SE(3) in assembly.json"),
+                ("world", "World Space (Baked)", "Bake final world pose into each part GLB with identity transform"),
+            ),
+            default="local",
+        )
         run_critic: bpy.props.BoolProperty(
             name="Run VLM Critic",
             description="Run optional Stage 6 visual critic after assembly",

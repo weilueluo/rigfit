@@ -21,6 +21,10 @@ __version__ = "0.2.0"
 if TYPE_CHECKING:
     from .pipeline.common import NvDiffRenderer as NvDiffRenderer
     from .pipeline.dino import TorchDinoExtractor as TorchDinoExtractor
+    from .pipeline.export import PartExportInfo as PartExportInfo
+    from .pipeline.export import export_assembled_glb as export_assembled_glb
+    from .pipeline.export import export_separated_parts as export_separated_parts
+    from .pipeline.export import load_separated_assembly as load_separated_assembly
     from .pipeline.pipeline import assemble_scene as assemble_scene
 
 
@@ -29,6 +33,15 @@ def __getattr__(name: str):
         from .pipeline.pipeline import assemble_scene
 
         return assemble_scene
+    if name in (
+        "PartExportInfo",
+        "export_assembled_glb",
+        "export_separated_parts",
+        "load_separated_assembly",
+    ):
+        from .pipeline import export as _export
+
+        return getattr(_export, name)
     if name == "TorchDinoExtractor":
         from .pipeline.dino import TorchDinoExtractor
 
@@ -47,6 +60,7 @@ __all__ = [
     "Material",
     "Mesh",
     "NvDiffRenderer",
+    "PartExportInfo",
     "Skeleton",
     "SkinWeights",
     "StaticMeshCodec",
@@ -55,4 +69,7 @@ __all__ = [
     "Track",
     "__version__",
     "assemble_scene",
+    "export_assembled_glb",
+    "export_separated_parts",
+    "load_separated_assembly",
 ]

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -24,9 +24,8 @@ import torch
 import torch.nn.functional as F
 from scipy import sparse
 
-from rigfit.codecs.gltf import GltfCodec
 from rigfit.core.topology import vertex_normals, weld
-from rigfit.core.types import Asset, Mesh
+from rigfit.core.types import Mesh
 from rigfit.pipeline.calibrate import CalibratedConceptView
 from rigfit.pipeline.common import (
     CARDINAL_VIEWS,
@@ -38,12 +37,34 @@ from rigfit.pipeline.crossings import (
     audit_full_stack_crossings,
     count_intermesh_crossings,
 )
+from rigfit.pipeline.export import export_assembled_glb, export_separated_parts
 from rigfit.pipeline.grounding import GroundingResult
 from rigfit.pipeline.kinematics import PartKinematicSpec, build_part_kinematic_spec
 from rigfit.pipeline.vol_cage import build_volumetric_cage
 from rigfit.pipeline.warp_bvh import WarpMeshBVH, warp_sdf
 
 ipctk.set_num_threads(min(8, os.cpu_count() or 4))
+
+__all__ = [
+    "DeformResult",
+    "PartDeformInfo",
+    "deform_contact_stage5",
+    "export_assembled_glb",
+    "export_separated_parts",
+    "rigid_micro_seat_surface_contact",
+    "rigid_sim3_micro_fit",
+]
+
+
+@dataclass(frozen=True)
+class PartDeformInfo:
+    """Per-part kinematic routing, Stage 5R Sim(3) delta, and deformation status."""
+
+    kinematic_class: str = "rigid"
+    attachment_mode: str = "surface_contact"
+    deformed: bool = False
+    rigid_fit_scale: float = 1.0
+    rigid_fit_shift: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -54,6 +75,7 @@ class DeformResult:
     total_before: int
     total_after: int
     timing_s: dict[str, float]
+    part_info: dict[str, PartDeformInfo] = field(default_factory=dict)
 
 
 def _aabb_overlap(m1: Mesh, m2: Mesh, pad: float = 0.005) -> bool:
@@ -639,6 +661,7 @@ def deform_contact_stage5(
     part_specs: dict[str, PartKinematicSpec] = {}
     hi_by_name: dict[str, Mesh] = {m.name: m for m in meshes_in}
     rigid_names: list[str] = []
+    rigid_fit_deltas: dict[str, tuple[float, tuple[float, float, float]]] = {}
     part_needs_cage: list[bool] = []
     t_rigid = time.perf_counter()
     for i, m in enumerate(meshes_in):
@@ -687,9 +710,20 @@ def deform_contact_stage5(
                 if b1_cnt < b0_cnt and (s_fit > 1.0005 or shift_mm > 1e-3):
                     hi_by_name[m.name] = fit_m
                     rest_verts_by_name[m.name] = fit_m.vertices.copy()
-                    if mir_name is not None and fit_mir is not None:
+                    rigid_fit_deltas[m.name] = (
+                        float(s_fit),
+                        (float(dt_fit[0]), float(dt_fit[1]), float(dt_fit[2])),
+                    )
+                    if mir_name is not None and fit_mir is not None and mir_m_in is not None:
                         hi_by_name[mir_name] = fit_mir
                         rest_verts_by_name[mir_name] = fit_mir.vertices.copy()
+                        c_mir0 = 0.5 * (mir_m_in.vertices.min(axis=0) + mir_m_in.vertices.max(axis=0))
+                        c_mir1 = 0.5 * (fit_mir.vertices.min(axis=0) + fit_mir.vertices.max(axis=0))
+                        dt_mir = c_mir1 - c_mir0
+                        rigid_fit_deltas[mir_name] = (
+                            float(s_fit),
+                            (float(dt_mir[0]), float(dt_mir[1]), float(dt_mir[2])),
+                        )
                     pair_tag = " (+mirror)" if mir_name is not None else ""
                     print(
                         f"  [Stage 5R] Rigid Sim(3) fit '{m.name}'{pair_tag} [{spec_i.kinematic_class}/{spec_i.attachment_mode}] "
@@ -1618,6 +1652,29 @@ def deform_contact_stage5(
     if save_proof is not None:
         _save_stage5_proof(base_mesh, final_meshes, cal_views, ren, Path(save_proof), mirror_source=mirror_source)
 
+    part_info_out: dict[str, PartDeformInfo] = {}
+    for fm in final_meshes:
+        spec_f = part_specs[fm.name]
+        s4_mesh = stage4_by_name[fm.name]
+        reverted_to_s4 = (fm is s4_mesh) or np.allclose(fm.vertices, s4_mesh.vertices, atol=1e-7)
+        if spec_f.allow_cage_deform:
+            deformed_f = not reverted_to_s4
+            s_fit_f, dt_fit_f = 1.0, (0.0, 0.0, 0.0)
+        else:
+            deformed_f = False
+            s_fit_f, dt_fit_f = (
+                (1.0, (0.0, 0.0, 0.0))
+                if reverted_to_s4
+                else rigid_fit_deltas.get(fm.name, (1.0, (0.0, 0.0, 0.0)))
+            )
+        part_info_out[fm.name] = PartDeformInfo(
+            kinematic_class=spec_f.kinematic_class,
+            attachment_mode=spec_f.attachment_mode,
+            deformed=deformed_f,
+            rigid_fit_scale=s_fit_f,
+            rigid_fit_shift=dt_fit_f,
+        )
+
     return DeformResult(
         meshes=final_meshes,
         crossings_before=cross_before,
@@ -1625,24 +1682,8 @@ def deform_contact_stage5(
         total_before=tot_before,
         total_after=tot_after,
         timing_s=timing,
+        part_info=part_info_out,
     )
-
-
-def export_assembled_glb(
-    base_mesh: Mesh,
-    part_meshes: list[Mesh],
-    out_path: str | Path,
-    skeleton=None,
-) -> Path:
-    """Export full multi-material PBR assembled GLB (base + all deformed parts)."""
-    out_p = Path(out_path)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    bm = base_mesh
-    if skeleton is None and bm.skin is not None:
-        bm = replace(bm, skin=None)
-    clean_parts = [replace(m, skin=None) if m.skin is not None else m for m in part_meshes]
-    GltfCodec().write(out_p, Asset(meshes=(bm, *clean_parts), skeleton=skeleton))
-    return out_p
 
 
 _PART_COLORS = [

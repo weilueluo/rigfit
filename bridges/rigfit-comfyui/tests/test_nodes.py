@@ -96,9 +96,13 @@ def test_node_mappings_and_comfy_schema_validity() -> None:
         "back_image",
         "right_image",
         "output_dir",
+        "output_mode",
+        "part_frame",
         "skip_deform",
         "device",
     }
+    assert asm_inputs["optional"]["output_mode"][0] == ["assembled", "parts", "both"]
+    assert asm_inputs["optional"]["part_frame"][0] == ["local", "world"]
     assert asm_inputs["optional"]["device"][0] == ["cuda", "cpu"]
     assert class_map["RigFitAssemble"].RETURN_TYPES == ("STRING", "IMAGE", "STRING")
     assert class_map["RigFitScanMeshFolder"].RETURN_TYPES == ("STRING", "STRING", "INT")
@@ -195,11 +199,15 @@ def test_assemble_orchestration_mocked(
         out_dir: Path,
         n_stage5_steps: int = 130,
         device: str = "cuda",
+        output_mode: str = "assembled",
+        part_frame: str = "local",
     ) -> dict:
         captured["scene_dir"] = Path(scene_dir)
         captured["out_dir"] = Path(out_dir)
         captured["n_stage5_steps"] = n_stage5_steps
         captured["device"] = device
+        captured["output_mode"] = output_mode
+        captured["part_frame"] = part_frame
 
         meta = json.loads((scene_dir / "meta.json").read_text(encoding="utf-8"))
         captured["meta"] = meta
@@ -262,25 +270,47 @@ def test_assemble_orchestration_mocked(
 
     captured_fb: dict = {}
 
-    def fake_no_preview(*, scene_dir: Path, out_dir: Path, n_stage5_steps: int = 130, device: str = "cuda"):
+    def fake_no_preview(
+        *,
+        scene_dir: Path,
+        out_dir: Path,
+        n_stage5_steps: int = 130,
+        device: str = "cuda",
+        output_mode: str = "assembled",
+        part_frame: str = "local",
+    ):
         captured_fb["n_stage5_steps"] = n_stage5_steps
+        captured_fb["output_mode"] = output_mode
+        captured_fb["part_frame"] = part_frame
         captured_fb["parts"] = sorted(p.name for p in (scene_dir / "parts_raw").glob("*.glb"))
-        assembled = out_dir / f"{scene_dir.name}_assembled.glb"
-        _write_box_glb(assembled, (0.6, 1.0, 0.4))
-        return {"pair": scene_dir.name, "glb": str(assembled)}
+        manifest = out_dir / "assembly.json"
+        manifest.write_text(json.dumps({"schema": "rigfit.assembly.v1"}), encoding="utf-8")
+        return {
+            "pair": scene_dir.name,
+            "output_mode": output_mode,
+            "part_frame": part_frame,
+            "glb": None,
+            "assembly_manifest": str(manifest),
+        }
 
     monkeypatch.setattr(nodes, "_load_assemble_scene", lambda: fake_no_preview)
     fb_out = tmp_path / "fallback"
-    _, fb_preview, _ = node.assemble(
+    fb_path, fb_preview, fb_metrics_json = node.assemble(
         front_image=front,
         base_mesh_path=str(base_glb),
         parts_dir_or_paths=str(mesh_dir),
         output_dir=str(fb_out),
+        output_mode="parts",
+        part_frame="world",
         skip_deform=False,
         device="cpu",
     )
     assert captured_fb["n_stage5_steps"] == 130
+    assert captured_fb["output_mode"] == "parts"
+    assert captured_fb["part_frame"] == "world"
     assert captured_fb["parts"] == ["cape.glb", "helmet.glb"]
+    assert Path(fb_path) == fb_out / "assembly.json"
+    assert json.loads(fb_metrics_json)["output_mode"] == "parts"
     assert tuple(fb_preview.shape) == (1, 24, 24, 3)
 
 

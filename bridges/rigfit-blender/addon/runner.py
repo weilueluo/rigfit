@@ -20,6 +20,8 @@ from typing import Any
 
 CARDINAL_VIEWS: tuple[str, ...] = ("front", "left", "back", "right")
 VALID_AXES: tuple[str, ...] = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+VALID_OUTPUT_MODES: tuple[str, ...] = ("assembled", "parts", "both")
+VALID_PART_FRAMES: tuple[str, ...] = ("local", "world")
 
 _ENV_PROBE_SCRIPT = (
     "import importlib.util, json, platform\n"
@@ -47,6 +49,8 @@ class AssembleOptions:
     critic: bool = False
     up_axis: str = "+Y"
     forward_axis: str = "+Z"
+    output_mode: str = "assembled"
+    part_frame: str = "local"
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,8 @@ class AssemblySummary:
 
     status: str
     output_glb: Path | None = None
+    output_mode: str = "assembled"
+    assembly_manifest: Path | None = None
     report_path: Path | None = None
     crossings_before: int | None = None
     crossings_after: int | None = None
@@ -373,6 +379,14 @@ def build_assemble_command(
     device = opts.device.strip()
     if not device:
         raise ValueError("Device must be a non-empty string (e.g. 'cuda' or 'cpu')")
+    if opts.output_mode not in VALID_OUTPUT_MODES:
+        raise ValueError(
+            f"Invalid output_mode {opts.output_mode!r}; expected one of {VALID_OUTPUT_MODES}"
+        )
+    if opts.part_frame not in VALID_PART_FRAMES:
+        raise ValueError(
+            f"Invalid part_frame {opts.part_frame!r}; expected one of {VALID_PART_FRAMES}"
+        )
 
     cmd = [
         str(Path(python_exe)),
@@ -385,6 +399,10 @@ def build_assemble_command(
         "--device",
         device,
     ]
+    if opts.output_mode != "assembled":
+        cmd.extend(["--output-mode", opts.output_mode])
+    if opts.part_frame != "local":
+        cmd.extend(["--part-frame", opts.part_frame])
     if opts.critic:
         cmd.append("--critic")
     return cmd
@@ -461,6 +479,10 @@ def _count_parts(data: Mapping[str, Any]) -> int:
     if isinstance(critic_parts, Mapping) and critic_parts:
         return len(critic_parts)
 
+    part_files = data.get("part_files")
+    if isinstance(part_files, Mapping) and part_files:
+        return len(part_files)
+
     by_pair = data.get("crossings_by_pair")
     if isinstance(by_pair, Mapping) and by_pair:
         names: set[str] = set()
@@ -482,13 +504,27 @@ def parse_report(report_path: str | Path) -> AssemblySummary:
     if not isinstance(data, dict) or "pair" not in data:
         raise ValueError(f"Malformed RigFit report: {path}")
 
-    glb_raw = data.get("glb")
-    if glb_raw:
-        glb_path = Path(glb_raw)
-        if not glb_path.is_absolute():
-            glb_path = (path.parent / glb_path).resolve()
+    output_mode = str(data.get("output_mode") or "assembled")
+
+    glb_path: Path | None
+    if "glb" in data:
+        glb_raw = data.get("glb")
+        if glb_raw:
+            glb_path = Path(glb_raw)
+            if not glb_path.is_absolute():
+                glb_path = (path.parent / glb_path).resolve()
+        else:
+            glb_path = None
     else:
         glb_path = (path.parent / f"{data['pair']}_assembled.glb").resolve()
+
+    manifest_raw = data.get("assembly_manifest")
+    if manifest_raw:
+        manifest_path: Path | None = Path(manifest_raw)
+        if not manifest_path.is_absolute():
+            manifest_path = (path.parent / manifest_path).resolve()
+    else:
+        manifest_path = None
 
     crossings_before = data.get("crossings_before")
     crossings_after = data.get("crossings_after")
@@ -508,6 +544,8 @@ def parse_report(report_path: str | Path) -> AssemblySummary:
     return AssemblySummary(
         status="completed",
         output_glb=glb_path,
+        output_mode=output_mode,
+        assembly_manifest=manifest_path,
         report_path=path,
         crossings_before=int(crossings_before) if crossings_before is not None else None,
         crossings_after=int(crossings_after) if crossings_after is not None else None,
@@ -516,6 +554,72 @@ def parse_report(report_path: str | Path) -> AssemblySummary:
         summary_text=" | ".join(segments),
         raw_report=data,
     )
+
+
+def gltf_matrix_to_blender_matrix(
+    m_gltf: Sequence[Sequence[float]],
+) -> tuple[tuple[float, float, float, float], ...]:
+    """Convert a row-major 4x4 glTF (+Y up, +Z fwd) transform to Blender (+Z up, -Y fwd).
+
+    Blender's glTF importer maps ``(x, y, z)_gltf -> (x, -z, y)_blender``, i.e. ``C`` with
+    ``C = [[1,0,0,0],[0,0,-1,0],[0,1,0,0],[0,0,0,1]]``. Similarity conjugation
+    ``C @ M_gltf @ C^T`` produces the exact Blender world matrix for an imported local GLB.
+    """
+    if len(m_gltf) != 4 or any(len(row) != 4 for row in m_gltf):
+        raise ValueError("Expected a 4x4 row-major matrix")
+    m = [[float(v) for v in row] for row in m_gltf]
+    return (
+        (m[0][0], -m[0][2], m[0][1], m[0][3]),
+        (-m[2][0], m[2][2], -m[2][1], -m[2][3]),
+        (m[1][0], -m[1][2], m[1][1], m[1][3]),
+        (0.0, 0.0, 0.0, 1.0),
+    )
+
+
+def load_assembly_manifest(manifest_path: str | Path) -> dict[str, Any]:
+    """Load and validate a RigFit ``assembly.json`` manifest without importing ``bpy``."""
+    path = Path(manifest_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Assembly manifest not found: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not str(data.get("schema_version", "")).startswith("1."):
+        raise ValueError(f"Unsupported or malformed assembly manifest: {path}")
+
+    root = path.parent
+    base_entry = data.get("base")
+    if not isinstance(base_entry, Mapping) or "file" not in base_entry:
+        raise ValueError(f"Manifest missing 'base.file': {path}")
+    base_file = (root / str(base_entry["file"])).resolve()
+    if not base_file.is_file():
+        raise FileNotFoundError(f"Manifest base GLB not found: {base_file}")
+
+    parts_resolved: list[dict[str, Any]] = []
+    for entry in data.get("parts", []):
+        if not isinstance(entry, Mapping) or "file" not in entry:
+            raise ValueError(f"Malformed part entry in manifest: {path}")
+        part_file = (root / str(entry["file"])).resolve()
+        if not part_file.is_file():
+            raise FileNotFoundError(f"Manifest part GLB not found: {part_file}")
+        mat_gltf = entry.get("matrix_4x4")
+        if mat_gltf is None:
+            raise ValueError(f"Manifest part {entry.get('name')!r} missing matrix_4x4")
+        parts_resolved.append(
+            {
+                **dict(entry),
+                "resolved_file": part_file,
+                "blender_matrix": gltf_matrix_to_blender_matrix(mat_gltf),
+            }
+        )
+
+    return {
+        "manifest_path": path,
+        "schema_version": data["schema_version"],
+        "scene": data.get("scene", path.parent.name),
+        "part_frame": data.get("part_frame", "local"),
+        "coordinate_system": data.get("coordinate_system", {}),
+        "base": {**dict(base_entry), "resolved_file": base_file},
+        "parts": parts_resolved,
+    }
 
 
 def _format_failure(label: str, proc: subprocess.CompletedProcess[str]) -> str:

@@ -26,8 +26,8 @@ Set `GEMINI_API_KEY` in your environment for Stage 2 semantic grounding, then re
 ### `RigFit: Concept-Guided 3D Assembly` (`RigFitAssemble`)
 Places and contact-fits unplaced 3D part meshes onto a base mesh guided by 1–4 orthographic concept turnaround `IMAGE` inputs.
 - **Required inputs:** `front_image` (`IMAGE`), `base_mesh_path` (`STRING`), `parts_dir_or_paths` (`STRING`, folder or newline-separated paths)
-- **Optional inputs:** `left_image`, `back_image`, `right_image` (`IMAGE`), `output_dir` (`STRING`), `skip_deform` (`BOOLEAN`), `device` (`cuda`/`cpu`)
-- **Outputs:** `glb_path` (`STRING`), `preview_image` (`IMAGE`), `metrics_json` (`STRING`)
+- **Optional inputs:** `left_image`, `back_image`, `right_image` (`IMAGE`), `output_dir` (`STRING`), `output_mode` (`assembled`/`parts`/`both`), `part_frame` (`local`/`world`), `skip_deform` (`BOOLEAN`), `device` (`cuda`/`cpu`)
+- **Outputs:** `glb_path` (`STRING` — assembled `.glb`, or `assembly.json` when `output_mode="parts"`), `preview_image` (`IMAGE`), `metrics_json` (`STRING`)
 
 ### `RigFit: Scan Generated Parts Folder` (`RigFitScanMeshFolder`)
 Scans a Tripo3D / Hunyuan3D / Meshy output directory for `base.glb` and part meshes (`*.glb` / `*.obj`, including `parts_raw/` or `parts/` subdirectories).

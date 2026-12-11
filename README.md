@@ -97,8 +97,13 @@ my_scene/
 Run from the CLI:
 
 ```bash
+# Single merged GLB (default)
 rigfit assemble my_scene --out output_dir
 rigfit inspect output_dir/my_scene/my_scene_assembled.glb
+
+# Separated fitted part GLBs + assembly.json placement manifest
+rigfit assemble my_scene --out output_dir --output-mode parts
+rigfit inspect output_dir/my_scene/assembly.json
 ```
 
 Or from Python:
@@ -106,8 +111,8 @@ Or from Python:
 ```python
 from rigfit import assemble_scene
 
-report = assemble_scene("my_scene", "output_dir")
-print(report["glb"], report["crossings_before"], "->", report["crossings_after"])
+report = assemble_scene("my_scene", "output_dir", output_mode="both")
+print(report["glb"], report["assembly_manifest"])
 ```
 
 ---

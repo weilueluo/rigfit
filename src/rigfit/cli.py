@@ -9,6 +9,7 @@ from pathlib import Path
 
 from rigfit import __version__
 from rigfit.codecs import GltfCodec, StaticMeshCodec
+from rigfit.pipeline.export import VALID_OUTPUT_MODES, VALID_PART_FRAMES
 
 
 def _cmd_assemble(args: argparse.Namespace) -> int:
@@ -29,6 +30,8 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
                 ren=ren,
                 device=args.device,
                 run_critic=args.critic,
+                output_mode=args.output_mode,
+                part_frame=args.part_frame,
             )
         )
 
@@ -36,7 +39,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
     for res in results:
         print(
             f"  {res['pair']:30s} | cross: {res['crossings_before']:6d} -> {res['crossings_after']:5d} "
-            f"| time: {res['total_s']:5.1f}s"
+            f"| mode: {res.get('output_mode', 'assembled'):9s} | time: {res['total_s']:5.1f}s"
         )
     return 0
 
@@ -45,6 +48,45 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     path = Path(args.mesh)
     if not path.is_file():
         raise FileNotFoundError(f"Asset not found: {path}")
+    if path.suffix.lower() == ".json":
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or "parts" not in manifest or "base" not in manifest:
+            raise ValueError(f"Not a RigFit assembly manifest: {path}")
+        root = path.parent
+        base_entry = manifest["base"]
+        base_file = root / base_entry["file"]
+        summary = {
+            "file": str(path),
+            "schema_version": manifest.get("schema_version"),
+            "scene": manifest.get("scene"),
+            "part_frame": manifest.get("part_frame"),
+            "coordinate_system": manifest.get("coordinate_system"),
+            "base": {
+                "file": base_entry.get("file"),
+                "exists": base_file.is_file(),
+                "skinned": base_entry.get("skinned"),
+                "joints": base_entry.get("joints"),
+                "animations": base_entry.get("animations", []),
+            },
+            "parts": [
+                {
+                    "name": p.get("name"),
+                    "file": p.get("file"),
+                    "exists": (root / p["file"]).is_file(),
+                    "kinematic_class": p.get("kinematic_class"),
+                    "attachment_mode": p.get("attachment_mode"),
+                    "deformed": p.get("deformed"),
+                    "mirror_of": p.get("mirror_of"),
+                    "layer_index": p.get("layer_index"),
+                    "position": p.get("position"),
+                    "rotation_quat_xyzw": p.get("rotation_quat_xyzw"),
+                }
+                for p in manifest.get("parts", [])
+            ],
+        }
+        print(json.dumps(summary, indent=2))
+        return 0
+
     codec = GltfCodec() if path.suffix.lower() in (".glb", ".gltf") else StaticMeshCodec()
     asset = codec.read(path)
     summary = {
@@ -91,6 +133,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output root directory (each scene writes to <out>/<scene_name>/).",
     )
     p_asm.add_argument(
+        "--output-mode",
+        choices=VALID_OUTPUT_MODES,
+        default="assembled",
+        help=(
+            "Output format: 'assembled' writes one merged GLB (default), "
+            "'parts' writes base.glb + parts/<name>.glb + assembly.json, "
+            "'both' writes both."
+        ),
+    )
+    p_asm.add_argument(
+        "--part-frame",
+        choices=VALID_PART_FRAMES,
+        default="local",
+        help=(
+            "Vertex frame for separated part GLBs when --output-mode is 'parts' or 'both': "
+            "'local' centers each part at its own origin and stores SE(3) placement in assembly.json (default), "
+            "'world' bakes final world pose into vertices and writes identity transforms."
+        ),
+    )
+    p_asm.add_argument(
         "--critic",
         action="store_true",
         help="Run optional Stage 6 VLM visual critique after assembly (off by default).",
@@ -102,8 +164,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_asm.set_defaults(func=_cmd_assemble)
 
-    p_ins = sub.add_parser("inspect", help="Print mesh, material, and rig summary for a GLB/OBJ asset.")
-    p_ins.add_argument("mesh", type=Path, help="Path to a .glb, .gltf, .obj, .ply, or .stl file.")
+    p_ins = sub.add_parser(
+        "inspect",
+        help="Print mesh, material, and rig summary for a GLB/OBJ asset or a RigFit assembly.json manifest.",
+    )
+    p_ins.add_argument(
+        "mesh",
+        type=Path,
+        help="Path to a .glb, .gltf, .obj, .ply, .stl, or assembly.json file.",
+    )
     p_ins.set_defaults(func=_cmd_inspect)
 
     return parser
