@@ -5,6 +5,7 @@
 **Concept-guided multi-part 3D assembly, contact fitting, and skinning — for any rigged or static base mesh.**
 
 [![CI](https://github.com/weilueluo/rigfit/actions/workflows/ci.yml/badge.svg)](https://github.com/weilueluo/rigfit/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/weilueluo/rigfit/blob/main/demos/colab_rigfit.ipynb)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-38BDF8.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
@@ -106,6 +107,15 @@ result = fit(
 
 ---
 
+## Integrations & Interactive Demos
+
+- **Google Colab** — [Run `demos/colab_rigfit.ipynb`](https://colab.research.google.com/github/weilueluo/rigfit/blob/main/demos/colab_rigfit.ipynb) (zero local setup; CPU contact fitting + optional T4/L4/A100 neural assembly)
+- **Hugging Face Gradio Space** — [`demos/hf_space/`](demos/hf_space/README.md) (interactive 3D viewer, 1-click synthetic demo, CPU + ZeroGPU ready)
+- **Blender 4.2+ Extension / Add-on** — [`bridges/rigfit-blender/`](bridges/rigfit-blender/README.md) (1-click 3D Viewport N-panel for CPU fitting & neural assembly; separate GPL-3.0-or-later subprocess bridge)
+- **ComfyUI Custom Nodes** — [`bridges/rigfit-comfyui/`](bridges/rigfit-comfyui/README.md) (`RigFitAssembleNeural`, `RigFitFitCPU`, `RigFitScanMeshFolder` + Tripo/Hunyuan3D example workflow)
+
+---
+
 ## Documentation
 
 - [Quickstart](docs/quickstart.md) — installation extras, manifests, and CLI usage
@@ -115,7 +125,7 @@ result = fit(
 
 ## License
 
-`rigfit` core, `bridges/rigfit-neural`, and `bridges/rigfit-unreal` are licensed under [Apache-2.0](LICENSE). The optional Blender bridge (`bridges/rigfit-blender`) is separate under GPL-3.0-or-later.
+`rigfit` core, `bridges/rigfit-neural`, `bridges/rigfit-comfyui`, `bridges/rigfit-unreal`, and `demos/` are licensed under [Apache-2.0](LICENSE). The optional Blender bridge (`bridges/rigfit-blender`) is separate under GPL-3.0-or-later.
 
 
 

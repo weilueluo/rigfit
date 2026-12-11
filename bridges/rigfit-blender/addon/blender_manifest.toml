@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "rigfit_blender"
+version = "0.1.0"
+name = "RigFit"
+tagline = "Fit, bind, and assemble 3D parts onto base meshes"
+maintainer = "RigFit Contributors"
+type = "add-on"
+
+website = "https://github.com/weilueluo/rigfit"
+tags = ["3D View", "Import-Export", "Mesh", "Rigging"]
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+copyright = [
+  "2026 RigFit Contributors",
+]
+
+[permissions]
+files = "Export scene GLBs and import fitted assembly GLBs"

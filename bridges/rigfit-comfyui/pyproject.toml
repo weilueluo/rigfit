@@ -1,0 +1,27 @@
+[project]
+name = "rigfit-comfyui"
+description = "ComfyUI custom nodes for RigFit: concept-guided 3D multi-part assembly, CPU contact fitting, and skinning."
+version = "0.1.0"
+license = { file = "LICENSE" }
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "rigfit>=0.1.0",
+    "numpy>=1.26",
+    "Pillow>=10",
+    "trimesh>=4",
+]
+
+[project.optional-dependencies]
+contact = ["rigfit[contact]>=0.1.0"]
+neural = ["rigfit-neural>=0.1.0"]
+
+[project.urls]
+Repository = "https://github.com/weilueluo/rigfit"
+Documentation = "https://github.com/weilueluo/rigfit/tree/main/bridges/rigfit-comfyui"
+"Bug Tracker" = "https://github.com/weilueluo/rigfit/issues"
+
+[tool.comfy]
+PublisherId = "weilueluo"
+DisplayName = "RigFit"
+Icon = ""

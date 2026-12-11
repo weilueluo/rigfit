@@ -1,0 +1,9 @@
+# Core CPU contact fitting & skinning
+rigfit>=0.1.0
+numpy>=1.26
+Pillow>=10
+trimesh>=4
+
+# Optional: GPU concept-guided multi-view assembly (RigFitAssembleNeural)
+# Install from the RigFit repository when CUDA + nvdiffrast are available:
+#   pip install -e bridges/rigfit-neural
