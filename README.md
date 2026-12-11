@@ -2,7 +2,7 @@
 
 # rigfit
 
-**Automatically assemble 3D parts onto any 3D model from concept art.**
+**Automatically assemble 3D models from concept art.**
 
 [![CI](https://github.com/weilueluo/rigfit/actions/workflows/ci.yml/badge.svg)](https://github.com/weilueluo/rigfit/actions/workflows/ci.yml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/weilueluo/rigfit/blob/main/demos/colab_rigfit.ipynb)
