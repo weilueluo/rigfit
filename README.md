@@ -24,18 +24,20 @@ One generic pipeline across characters, stylized models, quadrupeds, creatures, 
 
 ## Comparison
 
-![Benchmark comparison across Concept, RigFit (Ours), Raw Placement, Blender SW+DT, and RSWT+ARAP](docs/img/comparison_methods.jpg)
+![Ranger comparison across Concept, RigFit (Ours), Raw, Blender SW+DT, and RSWT+ARAP](docs/img/compare_ranger.jpg)
 
-| Method | Ranger Hits ↓ | Warhorse Hits ↓ | Mech Hits ↓ | Notes |
+![Warhorse comparison across Concept, RigFit (Ours), Raw, Blender SW+DT, and RSWT+ARAP](docs/img/compare_warhorse.jpg)
+
+![Mech comparison across Concept, RigFit (Ours), Raw, Blender SW+DT, and RSWT+ARAP](docs/img/compare_mech.jpg)
+
+| Method | Ranger Intersections ↓ | Warhorse Intersections ↓ | Mech Intersections ↓ | Notes |
 |---|---:|---:|---:|---|
-| **RigFit (Ours)** | **8,577** | **6,021** | **9,714** | 65%–96% fewer crossings; 0% rigid geometry distortion |
+| **RigFit (Ours)** | **8,577** | **6,021** | **9,714** | 65%–96% fewer mesh intersections; 0% rigid geometry distortion |
 | Raw Placement | 39,594 | 28,565 | 27,419 | Clipping and mis-scaled parts |
 | Blender SW + DT | 172,251 | 100,231 | 80,256 | Shrinkwrap crushes armor and cloth into base |
-| RSWT + ARAP | 198,094 | 31,794 | 72,711 | High penetration and 106%–210% surface strain |
-| Blender Cloth Collision | — | — | — | Timed out (`>58 min`, 16–19 GiB RAM) |
-| `pyuipc` GPU IPC | — | — | — | Rejected initial intersecting states (21k–42k witnesses) |
+| RSWT + ARAP | 198,094 | 31,794 | 72,711 | High clipping and 106%–210% surface strain |
 
-<sub>Exact bidirectional edge-triangle crossings measured against the unculled base mesh across the Tripo H3.5 modular multi-part benchmark. See [docs/benchmarks.md](docs/benchmarks.md) for full CPU/GPU ablations and stress-pose metrics.</sub>
+<sub>Lower is better. Counts exact mesh-to-mesh triangle intersections (clipping) against the full unculled base mesh. See [docs/benchmarks.md](docs/benchmarks.md) for full CPU/GPU ablations and stress-pose metrics.</sub>
 
 ---
 
