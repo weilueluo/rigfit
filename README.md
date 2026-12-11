@@ -9,8 +9,6 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-38BDF8.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
-Drop in concept art, a base 3D model, and separate 3D parts (clothes, armor, accessories) — get one cleanly fitted `.glb` with your original rig intact.
-
 </div>
 
 https://github.com/user-attachments/assets/eefd81e3-84b7-4841-ba00-e34dd623e0f0
