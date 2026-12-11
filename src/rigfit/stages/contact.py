@@ -94,7 +94,7 @@ def _rotations(rest, x, e, weights=None):
 class _Obstacles:
     def surfaces(self, meshes):
         previous = getattr(self, "_previous", {})
-        current = {m: previous[m] if m in previous else Surface(m) for m in meshes}
+        current = {m: previous[m] if m in previous else Surface.cached(m) for m in meshes}
         self._previous = current
         return tuple(current[m] for m in meshes)
 

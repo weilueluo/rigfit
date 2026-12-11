@@ -156,3 +156,24 @@ def test_tip_guard_counts_actual_crossings_not_faces_merely_spanning_the_cap(con
     field = Field((wall,), ctx.target)
     assert _upper_crossings(tip, field, ctx.up, 0.0) > 0
     assert _upper_crossings(tip, field, ctx.up, 0.2) == 0
+
+
+def test_yield_under_shell_guards_against_body_crossing_explosion(cylinder):
+    body = cylinder(radius=0.36, height=1.0)
+    levels = np.linspace(-0.6, 0.6, 33)
+    # Soft lining already close to body; tight rigid shell sits barely outside body.
+    soft = PartSpec("lining", _rings(0.375, levels), mode="drape", preplaced=True)
+    tight_shell = PartSpec(
+        "shell",
+        _rings(0.365, [-0.25, 0.25]),
+        mode="rigid",
+        preplaced=True,
+        enclose=True,
+        over=("lining",),
+    )
+    cfg = FitConfig(contact_iterations=1, culling="C0", qa=False)
+    res = RigFitPipeline(cfg).fit(AssemblySpec(body, (soft, tight_shell)))
+    lining = res.skins["lining"].fitted
+    # Body crossings must stay bounded rather than exploding inward under the tight shell.
+    assert count_crossings(lining, body) <= 128
+

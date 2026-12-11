@@ -221,7 +221,7 @@ class RigFitPipeline:
         targets, initial_depth = {}, {}
         lined_shells = set()
         raw = {"base": body}
-        raw_surfaces = [Surface(body)] if cfg.qa else []
+        raw_surfaces = [Surface.cached(body)] if cfg.qa else []
         ordered = list(_order(spec.parts))
 
         def _part_target(part):
@@ -318,6 +318,7 @@ class RigFitPipeline:
                     obs = observations[name]
                 else:
                     obs = vision.observe(ctx, part)
+                ctx = replace(ctx, observations=obs)
                 placed = placement.place(ctx, part, mesh, obs)
             places[name] = placed
             parts[name] = {"placement": placed.status, "diagnostics": dict(placed.diagnostics)}
@@ -349,11 +350,13 @@ class RigFitPipeline:
             if needs_hint:
                 continue
             skin = bind_layer(solid_ctx, part, outcome)
+            if hasattr(vision, "register_fitted"):
+                vision.register_fitted(ctx.body, name, skin.fitted)
             if tuck:
                 from rigfit.stages._contact_yield import yield_under_shell
 
                 lined_shells.add(name)
-                shell = Surface(skin.fitted)
+                shell = Surface.cached(skin.fitted)
                 axis = unit(target.axis) if target.joint is not None and target.axis.any() else up
                 indices = {m.name: i for i, m in enumerate(lower)}
                 for j, n in enumerate(tuck):
@@ -379,12 +382,14 @@ class RigFitPipeline:
                         lower[i] = welded_surface(under.fitted)
                         for p, stack in zip(motion, posed):
                             stack[i] = evaluate(under.mesh, p)
+                        if hasattr(vision, "register_fitted"):
+                            vision.register_fitted(ctx.body, n, under.fitted)
             if cfg.qa:
                 points = placed.mesh.vertices[np.unique(placed.mesh.faces)]
                 distances = np.concatenate([s.signed_distance(points) for s in raw_surfaces])
                 depth = -distances[distances < 0] * 1000
                 initial_depth[name] = float(np.percentile(depth, 99)) if len(depth) else 0.0
-                raw_surfaces.append(Surface(placed.mesh))
+                raw_surfaces.append(Surface.cached(placed.mesh))
             lower.append(welded_surface(skin.fitted))
             for p, stack in zip(motion, posed):
                 stack.append(evaluate(skin.mesh, p))

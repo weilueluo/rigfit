@@ -1,5 +1,6 @@
 """Transfer source joint indices and bind the fitted mesh with its exported weights."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -20,6 +21,48 @@ from ._symmetry import Sagittal
 __all__ = ["W0", "W2", "W3", "bind_unpose", "quantize"]
 
 _RIGID = {"rigid", "single_boot", "paired_rigid", "hinge", "socket", "cap"}
+
+_DONOR_CACHE_MAX = 4
+_donor_cache: OrderedDict[tuple[int, int, bytes], tuple[Mesh, Mesh, Surface]] = OrderedDict()
+_SUB_DONOR_CACHE_MAX = 16
+_sub_donor_cache: OrderedDict[tuple[int, int, bytes], tuple[Mesh, Surface]] = OrderedDict()
+
+
+def _posed_donor(bind_body: Mesh, palette: np.ndarray) -> tuple[Mesh, Surface]:
+    key = (id(bind_body.vertices), id(bind_body.faces), palette.tobytes())
+    entry = _donor_cache.get(key)
+    if (
+        entry is not None
+        and entry[0].vertices is bind_body.vertices
+        and entry[0].faces is bind_body.faces
+    ):
+        _donor_cache.move_to_end(key)
+        return entry[1], entry[2]
+    posed = evaluate(bind_body, palette)
+    surf = Surface.cached(posed)
+    _donor_cache[key] = (bind_body, posed, surf)
+    _donor_cache.move_to_end(key)
+    while len(_donor_cache) > _DONOR_CACHE_MAX:
+        _donor_cache.popitem(last=False)
+    return posed, surf
+
+
+def _cached_sub_surface(posed: Mesh, ids: np.ndarray) -> Surface:
+    key = (id(posed.vertices), id(posed.faces), ids.tobytes())
+    entry = _sub_donor_cache.get(key)
+    if (
+        entry is not None
+        and entry[0].vertices is posed.vertices
+        and entry[0].faces is posed.faces
+    ):
+        _sub_donor_cache.move_to_end(key)
+        return entry[1]
+    surf = Surface(Mesh(posed.vertices, posed.faces[ids]))
+    _sub_donor_cache[key] = (posed, surf)
+    _sub_donor_cache.move_to_end(key)
+    while len(_sub_donor_cache) > _SUB_DONOR_CACHE_MAX:
+        _sub_donor_cache.popitem(last=False)
+    return surf
 
 
 def quantize(weights, width=4):
@@ -193,7 +236,7 @@ def _restrict_donor(x, posed, donor, hit, tri, w, allowed):
     ids = np.flatnonzero(allowed[face_weights.argmax(1)])
     if not len(ids):
         return
-    sub = Surface(Mesh(posed.vertices, posed.faces[ids]))
+    sub = _cached_sub_surface(posed, ids)
     local = sub.closest(x[weak])
     hit.faces[weak] = ids[local.faces]
     tri[weak] = posed.faces[hit.faces[weak]]
@@ -238,7 +281,7 @@ def _bilateral_weights(ctx, mesh, head, tail, allowed, w):
     v = mesh.vertices
     center = plane.pivot(mesh)
     q = (v - center) @ plane.reflection + center
-    hit = Surface(mesh).closest(q)
+    hit = Surface.cached(mesh).closest(q)
     near = np.linalg.norm(q - hit.points, axis=1) < 0.025 * mesh.extent
     locked = np.asarray(mesh.attributes.get("_HANG", np.zeros(len(v)))).reshape(-1) >= 1
     use = near & ~locked
@@ -248,16 +291,9 @@ def _bilateral_weights(ctx, mesh, head, tail, allowed, w):
     return w
 
 
-def _solve(a, b, backend):
-    a = a.tocsc()
-    a.sum_duplicates()
-    a.sort_indices()
-    if backend == "splu":
-        return splu(a).solve(b)
-    try:
-        import cholespy
-    except ImportError as exc:
-        raise PluginUnavailable("W3 requires rigfit[cholespy]") from exc
+def _solve_cholespy(a, b):
+    import cholespy
+
     # Independent connected blocks avoid a monolithic sparse ordering on split shells.
     n, labels = sparse.csgraph.connected_components(a, directed=False)
     result = np.zeros_like(b)
@@ -276,6 +312,23 @@ def _solve(a, b, backend):
         solver.solve(rhs, out)
         result[ids] = out
     return result
+
+
+def _solve(a, b, backend, *, x0=None):
+    a = a.tocsc()
+    a.sum_duplicates()
+    a.sort_indices()
+    if backend == "splu":
+        if a.shape[0] > 2000:
+            try:
+                return _solve_cholespy(a, b)
+            except Exception:
+                pass
+        return splu(a).solve(b)
+    try:
+        return _solve_cholespy(a, b)
+    except ImportError as exc:
+        raise PluginUnavailable("W3 requires rigfit[cholespy]") from exc
 
 
 def _interpolate(x, f, weights, dist, normal, locked, fallback, backend):
@@ -321,7 +374,9 @@ def _interpolate(x, f, weights, dist, normal, locked, fallback, backend):
         a = energy[free][:, free] + sparse.diags(screen)
         cols = np.flatnonzero(ww.max(0) > 0)
         rhs = screen[:, None] * ww[free][:, cols] - energy[free][:, ~free] @ ww[~free][:, cols]
-        ww[np.ix_(free, cols)] = np.maximum(0.0, _solve(a, rhs, backend))
+        ww[np.ix_(free, cols)] = np.maximum(
+            0.0, _solve(a, rhs, backend, x0=ww[free][:, cols])
+        )
         bad = ww.sum(1) < 1e-12
         ww[bad] = fallback[src[bad]]
         ww /= ww.sum(1, keepdims=True)
@@ -352,33 +407,56 @@ def _rigid(ctx, part, m, instances, head, tail):
 class _PosePatch:
     points: np.ndarray
     rotation: np.ndarray
-    surfaces: tuple
+    colliders: tuple
+    search_points: np.ndarray | None = None
 
-    def depth(self, shift):
-        points = self.points + self.rotation @ shift
+    def _active_surfaces(self, points: np.ndarray):
+        p_lo = points.min(0)
+        p_hi = points.max(0)
+        out = []
+        for mesh, lo, hi in self.colliders:
+            if np.any(p_hi < lo) or np.any(p_lo > hi):
+                continue
+            out.append(Surface.cached(mesh))
+        return out
+
+    def depth(self, shift, *, full=False):
+        pts = self.points if (full or self.search_points is None) else self.search_points
+        points = pts + self.rotation @ shift
         worst = 0.0
-        for surface in self.surfaces:
+        for surface in self._active_surfaces(points):
             lo, hi = surface.bounds
             near = ((points >= lo) & (points <= hi)).all(1)
-            if near.any():
-                worst = max(worst, -surface.signed_distance(points[near]).min())
+            if not near.any():
+                continue
+            cand = points[near]
+            inside = surface.inside(cand)
+            if inside.any():
+                p_in = cand[inside]
+                d = np.linalg.norm(p_in - surface.closest(p_in).points, axis=1)
+                if len(d):
+                    worst = max(worst, float(d.max()))
         return worst
 
     def attached(self, mesh, delta, gap, tol):
         shift = self.rotation @ delta
-        if self.depth(delta) > self.depth(np.zeros(3)) + tol:
+        if self.depth(delta, full=True) > self.depth(np.zeros(3), full=True) + tol:
             return False
         original = mesh.with_vertices(self.points[: len(mesh.vertices)])
         trial = original.with_vertices(original.vertices + shift)
-        if sum(count_crossings(trial, s.mesh) for s in self.surfaces) > sum(
-            count_crossings(original, s.mesh) for s in self.surfaces
+        surfaces = self._active_surfaces(
+            np.vstack((original.vertices, trial.vertices))
+        )
+        if sum(count_crossings(trial, s.mesh) for s in surfaces) > sum(
+            count_crossings(original, s.mesh) for s in surfaces
         ):
             return False
-        for s in self.surfaces:
-            ds = np.linalg.norm(self.points - s.closest(self.points).points, axis=1)
+        pts = self.points if self.search_points is None else self.search_points
+        for s in surfaces:
+            ds = np.linalg.norm(pts - s.closest(pts).points, axis=1)
             near = ds <= 2 * gap + tol
             if near.any():
-                q = self.points[near] + shift
+                q = pts[near] + shift
                 if np.median(np.linalg.norm(q - s.closest(q).points, axis=1) - ds[near]) > tol:
                     return False
         return True
@@ -390,13 +468,16 @@ def _harmonize(ctx, mesh, joints, grounded=False):
     if not ctx.poses or not budget:
         return mesh.vertices, {}
     out, changes = mesh.vertices.copy(), {}
-    fit_stack = (ctx.palette, tuple(Surface(m) for m in ctx.colliders))
+    def _box(colliders):
+        return tuple((m, m.vertices.min(0), m.vertices.max(0)) for m in colliders if len(m.vertices))
+
+    fit_stack = (ctx.palette, _box(ctx.colliders))
     rest_palette = ctx.skeleton.palette()
     stacks, reference = [], fit_stack
     for palette, colliders in zip(ctx.poses, ctx.posed_colliders):
         if np.array_equal(palette, ctx.palette):
             continue
-        stack = palette, tuple(Surface(m) for m in colliders)
+        stack = palette, _box(colliders)
         if np.array_equal(palette, rest_palette):
             reference = stack
         else:
@@ -417,18 +498,30 @@ def _harmonize(ctx, mesh, joints, grounded=False):
         meshes.append(Mesh(x, f))
         subsets.append(ids)
         bones.append(j)
-        p = np.vstack((x, x[f[np.linspace(0, len(f) - 1, min(len(f), 1024), dtype=int)]].mean(1)))
+        fc = x[f[np.linspace(0, len(f) - 1, min(len(f), 1024), dtype=int)]].mean(1)
+        p = np.vstack((x, fc))
+        if len(x) > 2048:
+            p_sub = np.vstack(
+                (x[np.linspace(0, len(x) - 1, 2048, dtype=int)], fc[: min(len(fc), 512)])
+            )
+        else:
+            p_sub = None
 
         def at(stack):
             palette, surfaces = stack
             if palette is ctx.palette:
-                return _PosePatch(p, np.eye(3), surfaces)
+                return _PosePatch(p, np.eye(3), surfaces, p_sub)
             mat = palette[j] @ np.linalg.pinv(ctx.palette[j])
-            return _PosePatch(apply(mat, p), mat[:3, :3], surfaces)
+            return _PosePatch(
+                apply(mat, p),
+                mat[:3, :3],
+                surfaces,
+                None if p_sub is None else apply(mat, p_sub),
+            )
 
         anchors = [at(reference)]
         if reference is not fit_stack:
-            anchors.append(_PosePatch(p, np.eye(3), fit_stack[1]))
+            anchors.append(_PosePatch(p, np.eye(3), fit_stack[1], p_sub))
         samples.append((anchors, [at(stack) for stack in stacks]))
 
     tol = max(1e-6, 0.25 * ctx.config.gap_ratio) * ctx.scale
@@ -476,11 +569,16 @@ def _harmonize(ctx, mesh, joints, grounded=False):
         if value >= 0.9 * initial:
             continue
         value = max(
-            max(patch.depth(mat @ best) for patch in samples[i][1])
-            - samples[i][0][0].depth(mat @ best)
+            max(patch.depth(mat @ best, full=True) for patch in samples[i][1])
+            - samples[i][0][0].depth(mat @ best, full=True)
             for i, mat in zip(group, mats)
         )
-        if value >= 0.9 * initial:
+        initial_full = max(
+            max(patch.depth(zero, full=True) for patch in samples[i][1])
+            - samples[i][0][0].depth(zero, full=True)
+            for i, mat in zip(group, mats)
+        )
+        if value >= 0.9 * initial_full:
             continue
         if all(
             anchor.attached(meshes[i], mat @ best, ctx.scale * ctx.config.gap_ratio, tol)
@@ -510,8 +608,7 @@ class W0:
         pool = ctx.target.chain or ((ctx.target.joint,) if ctx.target.joint is not None else ())
         nearest = _nearest_bone(mesh.vertices, head, tail, pool or range(n))
         fallback = _one_hot(nearest, n)
-        posed_donor = evaluate(ctx.bind_body, ctx.palette)
-        surface = Surface(posed_donor)
+        posed_donor, surface = _posed_donor(ctx.bind_body, ctx.palette)
         x = mesh.vertices
         hit = surface.closest(x)
         tri = posed_donor.faces[hit.faces]

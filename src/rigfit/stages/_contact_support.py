@@ -117,7 +117,7 @@ def _height_budget(fiber, length, direction):
     )
 
 
-def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
+def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap, *, initial_audit=None):
     """Resolve crossing strips by moving coherent material outward, never back towards rest."""
     a, b = e.T
     length = np.linalg.norm(rest[a] - rest[b], axis=1)
@@ -127,12 +127,19 @@ def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
     if len(walls):
         i, j = np.sort(walls, axis=1).T
         tied = np.isin(a.astype(np.int64) * len(x) + b, i.astype(np.int64) * len(x) + j)
-    hits, nodes, points, obstacles = field.audit(x, faces, e)
+    if initial_audit is not None:
+        hits, nodes, points, obstacles = initial_audit
+    else:
+        hits, nodes, points, obstacles = field.audit(x, faces, e)
+    sd, normal = None, None
+    single_obs = len(field.surfaces) == 1
     for _ in range(8):
         if not hits:
             break
+        prev_hits = hits
         ids = np.unique(nodes)
-        sd, normal = field.ordered_sample(x)
+        if sd is None:
+            sd, normal = field.ordered_sample(x)
         inside = np.maximum(0, -sd)
         _, labels = connected_components(adjacency[ids][:, ids], directed=False)
         all_ids = np.ones(len(ids), bool)
@@ -154,6 +161,7 @@ def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
             if not local.all():
                 trials.append((local, unit(outward[local[corners].any(1)].mean(0))))
         trials.append((all_ids, unit((x[ids] - rest[ids]).mean(0))))
+        dv_cur = np.abs(sd) if single_obs else None
         for mask, direction in trials:
             if not direction.any():
                 continue
@@ -180,21 +188,40 @@ def press_witnesses(field, rest, x, faces, e, adjacency, walls, gap):
                 proposed = x.copy()
                 proposed[moving] += fraction * h[moving, None] * direction
                 proposed = _damp_inversions(x, proposed, rest, faces)
-                depth = np.maximum(0, -field.ordered_sample(proposed[moving])[0])
+                changed = np.any(proposed != x, axis=1)
+                if not changed.any():
+                    continue
+                sd_prop = sd.copy()
+                normal_prop = normal.copy()
+                sd_upd, n_upd = field.ordered_sample(proposed[changed])
+                sd_prop[changed] = sd_upd
+                normal_prop[changed] = n_upd
+                depth = np.maximum(0, -sd_prop[moving])
                 if (
                     np.count_nonzero(depth) > np.count_nonzero(old)
                     or depth.max() > old.max() + 2 * gap
                     or np.linalg.norm(depth) > np.linalg.norm(old) + np.sqrt(len(old)) * gap
                 ):
                     continue
-                count, next_nodes, q, obs = field.audit(proposed, faces, e)
+                dv_prop = np.abs(sd_prop) if single_obs else None
+                if int(changed.sum()) * 2 < len(x):
+                    old_local = field.audit(x, faces, e, active=changed, vertex_dist=dv_cur)[0]
+                    new_local = field.audit(proposed, faces, e, active=changed, vertex_dist=dv_prop)[
+                        0
+                    ]
+                    if hits - old_local + new_local >= hits:
+                        continue
+                count, next_nodes, q, obs = field.audit(proposed, faces, e, vertex_dist=dv_prop)
                 if count < hits:
                     hits, nodes, x, accepted = count, next_nodes, proposed, True
                     points, obstacles = q, obs
+                    sd, normal = sd_prop, normal_prop
                     break
             if accepted:
                 break
         if not accepted:
+            break
+        if len(faces) > 25_000 and prev_hits > 200 and (prev_hits - hits) < max(8, prev_hits // 100):
             break
     return x
 
@@ -253,9 +280,9 @@ def _warm_component(field, rest, faces, gap, need, normals, e):
     initial = field.count(Mesh(rest, faces))
     initial_cost = energy(need)
     best_key, best = (initial, initial_cost), rest.copy()
+    proposals = []
 
     def consider(candidate):
-        nonlocal best_key, best
         offset = candidate - rest
         move = np.any(offset != 0, axis=1)
         residual = need.copy()
@@ -266,9 +293,7 @@ def _warm_component(field, rest, faces, gap, need, normals, e):
             energy(residual) + 0.25 * np.mean(offset * offset) + np.mean((need.max() * strain) ** 2)
         )
         if cost < initial_cost:
-            key = field.count(Mesh(candidate, faces)), cost
-            if key < best_key:
-                best_key, best = key, candidate
+            proposals.append((float(cost), candidate))
 
     for direction in candidates:
         d = np.broadcast_to(direction, rest.shape)
@@ -336,4 +361,8 @@ def _warm_component(field, rest, faces, gap, need, normals, e):
             )
             current = _damp_inversions(current, trial, rest, faces)
         consider(current)
+    for cost, candidate in sorted(proposals, key=lambda row: row[0])[:4]:
+        key = field.count(Mesh(candidate, faces)), cost
+        if key < best_key:
+            best_key, best = key, candidate
     return best

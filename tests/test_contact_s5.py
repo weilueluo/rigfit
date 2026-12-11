@@ -586,3 +586,59 @@ def test_radial_support_does_not_take_a_long_exit(context, box):
     # displacement, but outside the body's geometric trust radius.
     push = np.array([[0, 0, 0.1]])
     np.testing.assert_array_equal(field.support(np.array([[0.38, 0, 0]]), push.copy(), 0.002), push)
+
+
+def test_continuous_lift_clears_local_indent_without_ballooning_clear_wings(context, box):
+    from rigfit.stages._contact_continuation import continued_lift
+    from rigfit.stages._contact_geometry import Field
+    from rigfit.stages.contact_s5 import _Samples
+
+    # Sheet sits clear at the outer wings (z=0.58) with a localized central dent (z=0.44).
+    def height(x, y):
+        return 0.58 - 0.14 * np.exp(-32 * ((x - 0.5) ** 2 + (y - 0.5) ** 2))
+
+    coarse, fine = _patch(11, height), _patch(25, height)
+    body = box(size=(2, 2, 1))
+    field = Field((body,), context(body, PartSpec("drape", fine)).target, gap=0.002)
+    out = continued_lift(
+        field,
+        coarse.vertices,
+        fine.vertices,
+        fine.faces,
+        _Samples(coarse.vertices, coarse.faces),
+        np.full(len(coarse.vertices), 0.002),
+        8,
+    )
+    assert field.sample(out)[0].min() > field.sample(fine.vertices)[0].min() + 0.03
+    wings = np.hypot(fine.vertices[:, 0], fine.vertices[:, 1]) > 0.35
+    # Already-clear wings must stay pinned close to their original height rather than ballooning.
+    assert np.median(np.abs(out[wings, 2] - fine.vertices[wings, 2])) < 0.015
+
+
+def test_cavity_single_partial_slice_does_not_flip_rigid_shell_sizing(context, cylinder):
+    from rigfit.stages._placement_geometry import _cavity_measure
+
+    body = cylinder(radius=0.35, height=1.2, n=48)
+    # Build an open-ended rigid cylinder with a notch in only the top ring (at most 1 cage ring).
+    shell = cylinder(radius=0.45, height=0.8, n=48)
+    v = shell.vertices[:-2].copy()
+    f = shell.faces[(shell.faces < len(v)).all(1)].copy()
+    # Open a narrow top-only asymmetric slot on one side so only 0 or 1 ring is partial.
+    top_notch = (v[:, 2] > 0.15) & (v[:, 0] > 0.35) & (abs(v[:, 1]) < 0.18)
+    keep = ~top_notch[f].any(1)
+    notched = Mesh(v, f[keep])
+    part = PartSpec("cuirass", notched, mode="rigid")
+    ctx = context(body, part)
+    surf_body = Surface(body)
+    surf_shell = Surface(notched)
+    enc0, floor0, _, cage0 = _cavity_measure(
+        ctx, part, surf_shell, surf_body, np.zeros(3), np.eye(3), np.zeros(3)
+    )
+    rot180 = np.diag([-1.0, -1.0, 1.0])
+    enc1, floor1, _, cage1 = _cavity_measure(
+        ctx, part, surf_shell, surf_body, np.zeros(3), rot180, np.zeros(3)
+    )
+    assert enc0 and enc1
+    assert not cage0 and not cage1
+    assert abs(floor0 - floor1) / max(floor0, floor1) < 0.05
+

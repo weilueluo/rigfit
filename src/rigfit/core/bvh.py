@@ -1,7 +1,11 @@
 """Reusable closest-triangle, oriented distance and first-hit ray queries."""
 
+import ctypes
+import sys
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cached_property
+from threading import Lock
 
 import numpy as np
 from scipy import sparse
@@ -12,7 +16,51 @@ from .topology import face_normals
 from .types import Mesh
 from .winding import FastWindingNumber, exact_winding_number
 
-__all__ = ["Closest", "Surface"]
+__all__ = ["Closest", "Surface", "embree_segment_hits"]
+
+
+def _disable_windows_ecoqos() -> None:
+    """Opt out of Windows 11 EcoQoS background E-core throttling for compute CLI runs."""
+    if sys.platform != "win32":
+        return
+    try:
+        from ctypes import wintypes
+
+        class _PowerThrottling(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("ControlMask", wintypes.ULONG),
+                ("StateMask", wintypes.ULONG),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        state = _PowerThrottling(Version=1, ControlMask=1, StateMask=0)
+        k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:
+        pass
+
+
+_disable_windows_ecoqos()
+_O3D_THREADS = 0
+_SURFACE_CACHE_MAX = 64
+_surface_cache: OrderedDict[tuple[int, int, str], "Surface"] = OrderedDict()
+_surface_cache_lock = Lock()
+
+
+def _unique_rows_exact(xyz: np.ndarray) -> np.ndarray:
+    """Bit-exact equivalent of np.unique(xyz, axis=0, return_inverse=True)[1]."""
+    arr = np.ascontiguousarray(xyz + 0.0, dtype=np.float64)
+    flat = arr.view(np.dtype((np.void, arr.shape[1] * arr.dtype.itemsize))).ravel()
+    _, inv = np.unique(flat, return_inverse=True)
+    return inv
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +100,227 @@ def _nearest(tri, q):
     return best, bary
 
 
+class StaticAABBHash:
+    """Exact conservative vectorized spatial hash for static triangle/edge AABBs."""
+
+    def __init__(self, lo: np.ndarray, hi: np.ndarray):
+        self.lo = lo
+        self.hi = hi
+        if not len(lo):
+            self.g_lo = np.zeros(3)
+            self.g_hi = np.zeros(3)
+            self.h = 1.0
+            self.dims = np.ones(3, dtype=np.int64)
+            self.sy = self.sz = 1
+            self.ids_s = self.uk = self.first = self.counts = self.big = np.empty(0, np.int64)
+            self.slot = None
+            return
+        self.g_lo = lo.min(0)
+        self.g_hi = hi.max(0)
+        ext = (hi - lo).max(1)
+        h = float(max(np.quantile(ext, 0.90), 1e-6)) * 1.25
+        span = np.maximum(self.g_hi - self.g_lo, h)
+        self.h = max(h, float(span.max()) / 10000.0)
+        dims = np.ceil(span / self.h).astype(np.int64) + 2
+        self.sy, self.sz = int(dims[1]), int(dims[2])
+        self.dims = dims
+        keys, ids, self.big = self._expand(lo, hi, clip=False)
+        if len(keys):
+            order = np.argsort(keys)
+            self.ids_s = ids[order]
+            self.uk, self.first, self.counts = np.unique(
+                keys[order], return_index=True, return_counts=True
+            )
+            total_cells = int(dims[0]) * int(dims[1]) * int(dims[2])
+            if total_cells <= 16_000_000:
+                slot = np.full(total_cells, -1, dtype=np.int32)
+                slot[self.uk] = np.arange(len(self.uk), dtype=np.int32)
+                self.slot = slot
+            else:
+                self.slot = None
+        else:
+            self.ids_s = self.uk = self.first = self.counts = np.empty(0, np.int64)
+            self.slot = None
+
+    def _expand(self, lo_x: np.ndarray, hi_x: np.ndarray, *, clip: bool):
+        c0 = np.floor((lo_x - self.g_lo) / self.h).astype(np.int64)
+        c1 = np.floor((hi_x - self.g_lo) / self.h).astype(np.int64)
+        if clip:
+            c0 = np.clip(c0, 0, self.dims - 1)
+            c1 = np.clip(c1, 0, self.dims - 1)
+        cnt = c1 - c0 + 1
+        vol = cnt[:, 0] * cnt[:, 1] * cnt[:, 2]
+        big = vol > 64
+        small_idx = np.flatnonzero(~big)
+        keys_list, ids_list = [], []
+        sy, sz = self.sy, self.sz
+        if len(small_idx):
+            s0, sc = c0[small_idx], cnt[small_idx]
+            v1 = (sc[:, 0] == 1) & (sc[:, 1] == 1) & (sc[:, 2] == 1)
+            if v1.any():
+                p = s0[v1]
+                keys_list.append((p[:, 0] * sy + p[:, 1]) * sz + p[:, 2])
+                ids_list.append(small_idx[v1])
+            rest = np.flatnonzero(~v1)
+            if len(rest):
+                r_ids = small_idx[rest]
+                r0, rc, rv = s0[rest], sc[rest], vol[r_ids]
+                tot = int(rv.sum())
+                rep = np.repeat(np.arange(len(rest)), rv)
+                cum = np.cumsum(rv) - rv
+                local = np.arange(tot, dtype=np.int64) - np.repeat(cum, rv)
+                cyz = rc[:, 1] * rc[:, 2]
+                dx = local // cyz[rep]
+                rem = local - dx * cyz[rep]
+                dy = rem // rc[rep, 2]
+                dz = rem - dy * rc[rep, 2]
+                keys_list.append(
+                    ((r0[rep, 0] + dx) * sy + (r0[rep, 1] + dy)) * sz + (r0[rep, 2] + dz)
+                )
+                ids_list.append(r_ids[rep])
+        keys = np.concatenate(keys_list) if keys_list else np.empty(0, np.int64)
+        ids = np.concatenate(ids_list) if ids_list else np.empty(0, np.int64)
+        return keys, ids, np.flatnonzero(big)
+
+    def query(self, q_lo: np.ndarray, q_hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if not len(q_lo) or not len(self.lo):
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        qi = np.flatnonzero(((q_lo <= self.g_hi) & (q_hi >= self.g_lo)).all(1))
+        if not len(qi):
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        qlo, qhi = q_lo[qi], q_hi[qi]
+        ak, aid, abig = self._expand(qlo, qhi, clip=True)
+        out_q, out_b = [], []
+        if len(ak) and len(self.uk):
+            if self.slot is not None:
+                pos = self.slot[ak]
+                valid = pos >= 0
+            else:
+                pos = np.searchsorted(self.uk, ak)
+                valid = (pos < len(self.uk)) & (self.uk[np.minimum(pos, len(self.uk) - 1)] == ak)
+            if valid.any():
+                v_aid = aid[valid]
+                v_pos = pos[valid]
+                v_cnt = self.counts[v_pos]
+                v_fst = self.first[v_pos]
+                tot = int(v_cnt.sum())
+                pq = np.repeat(v_aid, v_cnt)
+                cum = np.cumsum(v_cnt) - v_cnt
+                pb = self.ids_s[
+                    np.arange(tot, dtype=np.int64)
+                    - np.repeat(cum, v_cnt)
+                    + np.repeat(v_fst, v_cnt)
+                ]
+                m = (qlo[pq, 0] <= self.hi[pb, 0]) & (qhi[pq, 0] >= self.lo[pb, 0])
+                if m.any():
+                    pq, pb = pq[m], pb[m]
+                    m = (qlo[pq, 1] <= self.hi[pb, 1]) & (qhi[pq, 1] >= self.lo[pb, 1])
+                    if m.any():
+                        pq, pb = pq[m], pb[m]
+                        m = (qlo[pq, 2] <= self.hi[pb, 2]) & (qhi[pq, 2] >= self.lo[pb, 2])
+                        if m.any():
+                            out_q.append(pq[m])
+                            out_b.append(pb[m])
+        for i in abig:
+            m = ((qlo[i] <= self.hi) & (qhi[i] >= self.lo)).all(1)
+            if m.any():
+                j = np.flatnonzero(m)
+                out_q.append(np.full(len(j), i, np.int64))
+                out_b.append(j)
+        if len(self.big):
+            q_glo, q_ghi = qlo.min(0), qhi.max(0)
+            b_cand = self.big[
+                ((self.lo[self.big] <= q_ghi) & (self.hi[self.big] >= q_glo)).all(1)
+            ]
+            for j in b_cand:
+                m = ((qlo <= self.hi[j]) & (qhi >= self.lo[j])).all(1)
+                if m.any():
+                    i = np.flatnonzero(m)
+                    out_q.append(i)
+                    out_b.append(np.full(len(i), j, np.int64))
+        if not out_q:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        pq = np.concatenate(out_q)
+        pb = np.concatenate(out_b)
+        nb = len(self.lo)
+        code = pq * nb + pb
+        _, u = np.unique(code, return_index=True)
+        return qi[pq[u]], pb[u]
+
+
+def _ray_segment_hits(scene, tensor_cls, p0, p1, origin, scale, *, max_passes=32):
+    """Find all (segment_idx, face_idx) intersections of segments (p0, p1) with an Embree scene."""
+    if not len(p0):
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    q0 = (p0 - origin) / scale
+    q1 = (p1 - origin) / scale
+    diff = q1 - q0
+    seg_len = np.linalg.norm(diff, axis=1)
+    valid = seg_len > 1e-12
+    if not valid.any():
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    active = np.flatnonzero(valid)
+    d = np.zeros_like(diff)
+    d[valid] = diff[valid] / seg_len[valid, None]
+    p0_f = q0.astype(np.float32)
+    d_f = d.astype(np.float32)
+    seg_len_f = seg_len.astype(np.float32)
+    t_cur = np.zeros(len(p0), dtype=np.float32)
+    step = np.maximum(1e-5 * seg_len_f, 1e-6).astype(np.float32)
+    last_prim = np.full(len(p0), -1, dtype=np.int64)
+    out_e, out_f = [], []
+    for _ in range(max_passes):
+        if not len(active):
+            break
+        rays = np.empty((len(active), 6), dtype=np.float32)
+        rays[:, :3] = p0_f[active] + t_cur[active, None] * d_f[active]
+        rays[:, 3:] = d_f[active]
+        ans = scene.cast_rays(tensor_cls(rays), nthreads=_O3D_THREADS)
+        t_hit = ans["t_hit"].numpy()
+        prim = ans["primitive_ids"].numpy().astype(np.int64)
+        rem = seg_len_f[active] - t_cur[active]
+        hit = np.isfinite(t_hit) & (t_hit >= 0) & (t_hit <= rem + step[active])
+        if not hit.any():
+            break
+        hit_act = active[hit]
+        hit_prim = prim[hit]
+        out_e.append(hit_act)
+        out_f.append(hit_prim)
+        same = hit_prim == last_prim[hit_act]
+        advance = np.where(same, 4.0 * step[hit_act], step[hit_act])
+        t_cur[hit_act] += np.maximum(t_hit[hit], 0.0) + advance
+        last_prim[hit_act] = hit_prim
+        active = hit_act[t_cur[hit_act] < seg_len_f[hit_act]]
+    if not out_e:
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    ei = np.concatenate(out_e)
+    fi = np.concatenate(out_f)
+    if len(out_e) > 1:
+        order = np.lexsort((fi, ei))
+        ei, fi = ei[order], fi[order]
+        uniq = np.empty(len(ei), dtype=bool)
+        uniq[0] = True
+        uniq[1:] = (ei[1:] != ei[:-1]) | (fi[1:] != fi[:-1])
+        ei, fi = ei[uniq], fi[uniq]
+    return ei, fi
+
+
+def embree_segment_hits(vertices, faces, p0, p1):
+    """Build a temporary normalized Open3D Embree scene on (vertices, faces) and trace segments."""
+    if not len(faces) or not len(p0):
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    import open3d as o3d
+
+    lo = vertices[faces].min((0, 1))
+    hi = vertices[faces].max((0, 1))
+    origin = 0.5 * (lo + hi)
+    scale = max(float(np.linalg.norm(hi - lo)), 1e-6)
+    xyz = ((vertices - origin) / scale).astype(np.float32)
+    scene = o3d.t.geometry.RaycastingScene(nthreads=_O3D_THREADS)
+    scene.add_triangles(o3d.core.Tensor(xyz), o3d.core.Tensor(faces.astype(np.uint32)))
+    return _ray_segment_hits(scene, o3d.core.Tensor, p0, p1, origin, scale)
+
+
 class Surface:
     """CPU Open3D scene, or an exact triangle shortlist when Open3D is absent."""
 
@@ -63,7 +332,6 @@ class Surface:
         self.origin = (self.bounds[0] + self.bounds[1]) / 2
         self.scale = mesh.extent or 1.0
         self.xyz = (mesh.vertices - self.origin) / self.scale
-        self.tri = self.xyz[mesh.faces]
         self.normals = face_normals(self.xyz, mesh.faces)
         self.scene = None
         if backend not in ("auto", "open3d", "scipy"):
@@ -76,11 +344,77 @@ class Surface:
                     raise
             else:
                 self.tensor = o3d.core.Tensor
-                self.scene = o3d.t.geometry.RaycastingScene(nthreads=1)
+                self.scene = o3d.t.geometry.RaycastingScene(nthreads=_O3D_THREADS)
                 self.scene.add_triangles(
                     self.tensor(self.xyz.astype("float32")),
                     self.tensor(mesh.faces.astype("uint32")),
                 )
+
+    def segment_hits(self, p0, p1):
+        """Find all (segment_idx, face_idx) intersections against this surface's Embree scene."""
+        if self.scene is None:
+            raise RuntimeError("segment_hits requires Open3D scene")
+        return _ray_segment_hits(self.scene, self.tensor, p0, p1, self.origin, self.scale)
+
+    @classmethod
+    def cached(cls, mesh: Mesh, *, backend="auto") -> "Surface":
+        """Reuse a Surface for identical immutable Mesh vertex/face buffers."""
+        key = (id(mesh.vertices), id(mesh.faces), backend)
+        with _surface_cache_lock:
+            entry = _surface_cache.get(key)
+            if (
+                entry is not None
+                and entry.mesh.vertices is mesh.vertices
+                and entry.mesh.faces is mesh.faces
+            ):
+                _surface_cache.move_to_end(key)
+                return entry
+        surface = cls(mesh, backend=backend)
+        with _surface_cache_lock:
+            _surface_cache[key] = surface
+            _surface_cache.move_to_end(key)
+            while len(_surface_cache) > _SURFACE_CACHE_MAX:
+                _surface_cache.popitem(last=False)
+        return surface
+
+    @cached_property
+    def tri(self):
+        return self.xyz[self.mesh.faces]
+
+    @cached_property
+    def face_boxes(self):
+        fv = self.mesh.vertices[self.mesh.faces]
+        return fv.min(1), fv.max(1)
+
+    @cached_property
+    def edge_boxes(self):
+        from .topology import edges as mesh_edges
+
+        e = mesh_edges(self.mesh.faces)
+        ev = self.mesh.vertices[e]
+        return e, ev.min(1), ev.max(1)
+
+    @cached_property
+    def face_hash(self) -> StaticAABBHash:
+        return StaticAABBHash(*self.face_boxes)
+
+    @cached_property
+    def edge_hash(self) -> StaticAABBHash:
+        _, lo, hi = self.edge_boxes
+        return StaticAABBHash(lo, hi)
+
+    def unsigned_distance(self, points):
+        """Fast unsigned distance to the surface using Open3D Embree when available."""
+        p = np.asarray(points, float).reshape(-1, 3)
+        if not len(p):
+            return np.empty(0, float)
+        if self.scene is not None:
+            q = ((p - self.origin) / self.scale).astype("float32")
+            return self.scene.compute_distance(
+                self.tensor(q), nthreads=_O3D_THREADS
+            ).numpy().astype(float) * self.scale
+        hit = self.closest(p)
+        return np.linalg.norm(p - hit.points, axis=1)
 
     @cached_property
     def winding(self):
@@ -90,7 +424,7 @@ class Surface:
     def _sign_topology(self):
         # UV and material splits are not boundaries. Do not repair holes or
         # merge merely nearby sheets when deciding whether parity is admissible.
-        _, inv = np.unique(self.xyz, axis=0, return_inverse=True)
+        inv = _unique_rows_exact(self.xyz)
         f = inv.reshape(-1)[self.mesh.faces]
         a = f.ravel().astype(np.int64)
         b = f[:, [1, 2, 0]].ravel().astype(np.int64)
@@ -106,8 +440,10 @@ class Surface:
             i, j = np.divmod(keys, n)
             g = sparse.csr_matrix((np.ones(len(i), bool), (i, j)), shape=(n, n))
             _, labels = connected_components(g, directed=False)
-            a, b, c = self.tri.transpose(1, 0, 2)
-            parity = len(np.unique(labels[f[:, 0]])) == 1 and _dot(a, np.cross(b, c)).sum() > 0
+            if len(np.unique(labels[f[:, 0]])) == 1:
+                mf = self.mesh.faces
+                v0, v1, v2 = self.xyz[mf[:, 0]], self.xyz[mf[:, 1]], self.xyz[mf[:, 2]]
+                parity = bool(_dot(v0, np.cross(v1, v2)).sum() > 0)
         exceptional = (counts[inverse] > 2).reshape(-1, 3).any(1)
         return closed, parity, exceptional
 
@@ -125,11 +461,21 @@ class Surface:
             raise ValueError("nonfinite inside query")
         if self.scene is None or not self.is_watertight:
             return self.winding(p) > 0.5
-        q = ((p - self.origin) / self.scale).astype("float32")
+        lo, hi = self.bounds
+        in_box = ((p >= lo) & (p <= hi)).all(1)
+        if not in_box.any():
+            return np.zeros(len(p), bool)
+        out = np.zeros(len(p), bool)
+        p_in = p[in_box]
+        q = ((p_in - self.origin) / self.scale).astype("float32")
         if self._sign_topology[1]:
-            return (
-                self.scene.compute_occupancy(self.tensor(q), nthreads=1, nsamples=3).numpy() > 0.5
+            out[in_box] = (
+                self.scene.compute_occupancy(
+                    self.tensor(q), nthreads=_O3D_THREADS, nsamples=3
+                ).numpy()
+                > 0.5
             )
+            return out
         # A closed chain can have overlapping, inward, or nested components.
         # Sum signed crossings instead of losing multiplicity to ray parity.
         degree, check = self._closed_degree(q, [0.327311, -0.216837, 1.0])
@@ -143,16 +489,17 @@ class Surface:
             # ray. Direct solid angles give the same oriented sign.
             if len(check) <= 8 and "winding" not in self.__dict__:
                 degree[check] = exact_winding_number(
-                    self.xyz, self.mesh.faces, (p[check] - self.origin) / self.scale
+                    self.xyz, self.mesh.faces, (p_in[check] - self.origin) / self.scale
                 )
             else:
-                degree[check] = self.winding(p[check])
-        return degree > 0.5
+                degree[check] = self.winding(p_in[check])
+        out[in_box] = degree > 0.5
+        return out
 
     def _closed_degree(self, q, direction):
         direction = np.asarray(direction, dtype="float32")
         rays = np.column_stack((q, np.broadcast_to(direction, q.shape)))
-        hits = self.scene.list_intersections(self.tensor(rays), nthreads=1)
+        hits = self.scene.list_intersections(self.tensor(rays), nthreads=_O3D_THREADS)
         ids = hits["ray_ids"].numpy().astype(int)
         faces = hits["primitive_ids"].numpy().astype(int)
         cosine = self.normals[faces] @ direction
@@ -175,17 +522,22 @@ class Surface:
         q = (np.asarray(points, float).reshape(-1, 3) - self.origin) / self.scale
         if not np.isfinite(q).all():
             raise ValueError("nonfinite closest point query")
+        n_faces = len(self.mesh.faces)
         if self.scene is not None and len(q):
-            hit = self.scene.compute_closest_points(self.tensor(q.astype("float32")), nthreads=1)
+            hit = self.scene.compute_closest_points(
+                self.tensor(q.astype("float32")), nthreads=_O3D_THREADS
+            )
             ids = hit["primitive_ids"].numpy().astype(int)
             uv = hit["primitive_uvs"].numpy().astype(float)
             bary = np.column_stack((1 - uv.sum(1), uv))
-            invalid = (ids >= len(self.tri)) | ~np.isfinite(bary).all(1)
+            invalid = (ids >= n_faces) | ~np.isfinite(bary).all(1)
             if invalid.any():
                 ids[invalid], bary[invalid] = self._scipy_closest(q[invalid])
         else:
             ids, bary = self._scipy_closest(q)
-        xyz = np.einsum("ni,nij->nj", bary, self.mesh.vertices[self.mesh.faces[ids]])
+        f = self.mesh.faces[ids]
+        mv = self.mesh.vertices
+        xyz = bary[:, 0:1] * mv[f[:, 0]] + bary[:, 1:2] * mv[f[:, 1]] + bary[:, 2:3] * mv[f[:, 2]]
         return Closest(xyz, self.normals[ids], ids, bary)
 
     def _scipy_closest(self, q):
@@ -254,7 +606,7 @@ class Surface:
             raise ValueError("rays require finite origins and nonzero directions")
         if self.scene is not None and len(o):
             rays = self.tensor(np.column_stack((o, d)).astype("float32"))
-            hit = self.scene.cast_rays(rays, nthreads=1)
+            hit = self.scene.cast_rays(rays, nthreads=_O3D_THREADS)
             t = hit["t_hit"].numpy().astype(float) * self.scale
             return t, np.where(np.isfinite(t), hit["primitive_ids"].numpy().astype(np.int64), -1)
         a, b, c = self.tri.transpose(1, 0, 2)

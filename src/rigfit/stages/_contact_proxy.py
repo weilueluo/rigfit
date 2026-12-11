@@ -48,9 +48,9 @@ def proxy(v, f):
         ids, local = np.unique(selected, return_inverse=True)
         x, tri = v[ids], local.reshape(-1, 3)
         lineage = np.arange(len(ids))
-        budget = max(16, round(12_000 * len(tri) / len(f)))
+        budget = max(16, round(8_000 * len(tri) / len(f)))
         for _ in range(3):
-            if len(tri) <= budget * 1.1:
+            if len(tri) <= budget * 1.25:
                 break
             origin, scale = x.mean(0), np.ptp(x, axis=0).max()
             normalized = (x - origin) / scale

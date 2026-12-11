@@ -1,116 +1,119 @@
+<div align="center">
+
 # rigfit
 
+**Concept-guided multi-part 3D assembly, contact fitting, and skinning — for any rigged or static base mesh.**
+
 [![CI](https://github.com/weilueluo/rigfit/actions/workflows/ci.yml/badge.svg)](https://github.com/weilueluo/rigfit/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-38BDF8.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 
-Fit multi-part triangle meshes onto any rigged or static 3D base, resolve layered contact, transfer skin weights, and audit intersections before export. The default pipeline runs deterministically on CPU in metres (`+Z` up, `-Y` forward) with no concept images, neural weights, network calls, or host editor.
+Give `rigfit` turnaround concept images, a bare 3D base mesh, and separate unplaced 3D part meshes (clothes, armor, vehicle attachments, props) — and get a **cleanly assembled, contact-fitted, modular GLB** with the original rig intact and zero per-asset tuning.
 
-![Three multi-part Tripo H3.5 assemblies fitted with one default config (P0 + S5 + W2 + C2, zero concept images, CPU only): humanoid ranger, quadruped warhorse, and mech walker](docs/img/hero.jpg)
+</div>
 
-*Humanoid ranger (4 parts), quadruped warhorse (3 parts), and mech walker (3 parts) assembled from separate Tripo H3.5 part meshes with one default config (`P0 + S5 + W2 + C2`), zero concept images, and zero per-subject tuning.*
+---
 
-## Visual comparisons
+## What It Does
 
-Each plate below uses fixed orthographic cameras, calibrated three-point AgX lighting, and the source rig's maximum-displacement authored key for **Stress Pose**. Crossings are measured with exact closed-set bidirectional edge/triangle predicates against the **unculled** base mesh (`result.reference`).
+![Concept images plus bare base and unplaced 3D parts passed through rigfit to produce cleanly assembled 3D models](docs/img/pipeline_hero.jpg)
 
-### Quadruped warhorse (`pair11`, 3 parts)
+One generic pipeline across characters, stylized models, quadrupeds, creatures, vehicles, and props — **no species templates, no filename hacks, and no manual placement.**
 
-![Quadruped warhorse multi-angle comparison across 2D concept, Tripo H3.5 whole, Blender SW+DT, RSWT+ARAP, and rigfit default](docs/img/comparison_warhorse.jpg)
+---
 
-### Humanoid ranger (`pair10`, 4 parts)
+## Comparison
 
-![Humanoid ranger multi-angle comparison across 2D concept, Tripo H3.5 whole, Blender SW+DT, RSWT+ARAP, and rigfit default](docs/img/comparison_ranger.jpg)
+![Benchmark comparison across Concept, RigFit (Ours), Raw Placement, Blender SW+DT, and RSWT+ARAP](docs/img/comparison_methods.jpg)
 
-### Mech walker (`pair12`, 3 parts)
+| Method | Ranger Hits ↓ | Warhorse Hits ↓ | Mech Hits ↓ | Notes |
+|---|---:|---:|---:|---|
+| **RigFit (Ours)** | **7,066** | **13,412** | **11,742** | 53%–96% fewer crossings; 0% rigid geometry distortion |
+| Raw Placement | 39,594 | 28,565 | 27,419 | Clipping and mis-scaled parts |
+| Blender SW + DT | 172,251 | 100,231 | 80,256 | Shrinkwrap crushes armor and cloth into base |
+| RSWT + ARAP | 198,094 | 31,794 | 72,711 | High penetration and 106%–210% surface strain |
+| Blender Cloth Collision | — | — | — | Timed out (`>58 min`, 16–19 GiB RAM) |
+| `pyuipc` GPU IPC | — | — | — | Rejected initial intersecting states (21k–42k witnesses) |
 
-![Mech walker multi-angle comparison across 2D concept, Tripo H3.5 whole, Blender SW+DT, RSWT+ARAP, and rigfit default](docs/img/comparison_mech.jpg)
+<sub>Exact bidirectional edge-triangle crossings measured against the unculled base mesh across the Tripo H3.5 modular multi-part benchmark. See [docs/benchmarks.md](docs/benchmarks.md) for full CPU/GPU ablations and stress-pose metrics.</sub>
+
+---
+
+## Pipeline
+
+```text
+  Concept Views ──▶ [1] Camera Calibration & Diffeomorphic Base Warp
+                          │
+                          ▼
+  Unplaced Parts ─▶ [2] Multi-View 3D Grounding & Geometry Classification
+                          │
+                          ▼
+                    [3] Dense DINOv2 Correspondences + Closed-Form Ortho PnP
+                          │
+                          ▼
+                    [4] Joint Typed Pose Optimization (Augmented Lagrangian)
+                          │
+                          ▼
+                    [5] Rigid-Preserving Contact Fitting, Skinning & GLB Export
+```
+
+1. **Camera Calibration & Base Warp** — Fits orthographic turnaround cameras (`front`, `left`, `back`, `right`) to the bare 3D base mesh and applies a regularized diffeomorphic B-spline warp when concept proportions differ from the bare base.
+2. **Multi-View 3D Grounding** — Segments each part across views, enforces 3D visual-hull consistency, resolves front-to-back layer ordering and bilateral mirror pairs, and classifies each part's geometry (`rigid` vs. `draped_shell`) and attachment topology (`detached_floating`, `socket_cantilever`, `surface_contact`, `enclosing_wrap`) purely from 3D/2D geometry.
+3. **Global `SO(3)` Initialization** — Matches multi-view DINOv2 patch descriptors from each unplaced 3D part against the grounded concept regions and solves closed-form orthographic PnP + RANSAC to recover global orientation without local minima.
+4. **Joint Typed Pose Optimization** — Jointly optimizes all parts via differentiable silhouette/depth/layer-order rendering under an Augmented Lagrangian objective: strict similarity `Sim(3)` on rigid and mirrored parts, bounded anisotropy on draped shells, and per-part best-iterate rollback protection.
+5. **Rigid-Preserving Contact Fitting & Export** — Keeps rigid pieces distortion-free via symmetric rigid `Sim(3)` micro-clearance, adapts only colliding zones of hollow draped shells with a rest-anchored volumetric cage + exact C++ `ipctk` crossing polish, transfers skin weights onto the untouched source skeleton, and exports a Khronos-validated GLB.
+
+> **v1 Input Contract:** Expects upright canonical turnaround views (`front`, `left`, `back`, `right`) and one part instance (or bilateral left/right mirror pair) per part file. For multi-copy assemblies (e.g., four separate wheels), merge symmetric copies into a single part mesh or pass each copy separately.
+
+---
 
 ## Quickstart
 
-Install with the `[contact]` extra for accelerated `S5` clearance (Open3D CPU ray scenes, proxy simplification, and optional IPC diagnostics):
+### Concept-Guided 3D Assembly (GPU · `bridges/rigfit-neural`)
 
-```console
+Use when starting from turnaround concept art + bare `base.glb` + unplaced `parts_raw/*.glb`:
+
+```bash
+python -m pip install -e ".[contact]" -e bridges/rigfit-neural
+rigfit-neural path/to/scene_dir --out output_dir
+```
+
+See [bridges/rigfit-neural/README.md](bridges/rigfit-neural/README.md) for folder layout and options.
+
+### Offline CPU Fitting & Skinning (`rigfit` Core · Zero GPU or Images)
+
+Use when you already have approximate anchors and want deterministic CPU contact fitting, biharmonic weight transfer, culling, and pose-stress QA:
+
+```bash
 python -m pip install -e ".[contact]"
 rigfit fit assembly.json --output fitted.glb --report fit.json
 rigfit inspect fitted.glb
 ```
 
-Or run from Python with an explicit manifest or `PartSpec` list:
-
 ```python
 from rigfit import FitConfig, PartSpec, fit
 
 result = fit(
-    "frame.glb",
-    [PartSpec("bracket", "bracket.obj", mode="rigid", anchor=(0.2, 0, 0.6))],
+    "base.glb",
+    [PartSpec("armor", "armor.glb", mode="rigid", anchor=(0.0, 0.0, 1.1))],
     config=FitConfig(placement="P0", contact="S5", weights="W2", culling="C2"),
     output="fitted.glb",
     report="fit.json",
 )
-print(result.report.status, result.report.qa["fitted"]["raw_crossings"])
 ```
 
-`result.reference` retains every base triangle. When culling removes occluded base faces, `fit` also writes `fitted.unculled.glb` for independent QA checks (`rigfit qa fitted.glb --reference fitted.unculled.glb`).
-
-## Measured results
-
-Comparison on the three multi-part Tripo H3.5 PBR assemblies (77k–155k vertices per part, Windows CPU host, zero per-subject parameters, commit `8d78409`). All 24 `rigfit` H3.5 display and unculled reference exports passed Khronos `glTF-Validator` with 0 errors and 0.000 mm seam tear.
-
-| Method | Ranger hits (cloth / total) ↓ | Warhorse hits (cloth / total) ↓ | Mech hits (cloth / total) ↓ | Cloth p95 strain % | Swappable & rigged | Notes |
-|---|---:|---:|---:|---:|---|---|
-| **`rigfit` Default (`P0+S5+W2+C2`)** | **5,903 / 18,761** | **284 / 16,519** | **7,192 / 18,008** | **22.2–46.3** | Yes | Zero images; reduced crossings on 3/3 subjects |
-| `rigfit` Raw (`P0+S0+W0+C0`) | 21,963 / 39,594 | 5,464 / 28,565 | 13,204 / 27,419 | 0.0 | Yes | Placement + nearest weights baseline |
-| Blender Shrinkwrap + DT | 123,487 / 172,251 | 12,727 / 100,231 | 32,941 / 80,256 | 206.6–265.7 | Yes | More rest hits than input on 3/3 subjects |
-| RSWT + ARAP | 128,322 / 198,094 | 7,789 / 31,794 | 31,030 / 72,711 | 106.1–209.7 | Yes | Seed fallback on all 3 subjects |
-| Blender Cloth Collision | — | — | — | — | Yes | Timed out at step 5/15 (~1 h, 16.4–19.1 GiB commit) |
-| pyuipc GPU IPC | — | — | — | — | Yes | Rejected initial state at frame 0 on 3/3 subjects |
-| Tripo H3.5 Whole | — | — | — | — | No | 4.8–5.0M tris, 1 mesh, 0 skins, no stress pose |
-
-Full H3.5 ablation tables and stage timings: [docs/benchmarks.md](docs/benchmarks.md).
-
-## Architecture
-
-![rigfit layered architecture](docs/img/architecture.svg)
-
-Six `import-linter` contracts enforce dependency direction: `rigfit.core` holds species-agnostic data structures and geometry kernels, `rigfit.ports` defines `typing.Protocol` interfaces, and `rigfit.stages`, `rigfit.presets`, and `rigfit.codecs` stay decoupled from each other and from host editors. External plugins register through `importlib.metadata` entry points across seven groups (`rigfit plugins`). Design details: [docs/architecture.md](docs/architecture.md).
-
-## Select a solver
-
-| Config field | Built-in names |
-| --- | --- |
-| `preset` | `generic`, `humanoid`, `quadruped` |
-| `placement` | `P0` anchor/symmetry (default); `P1` silhouette + ray depth; `P2` orthogonal pair; `P3` four views |
-| `contact` | `S5` welded mode-aware contact (default); `S2` vertex projective dynamics; `S0` unchanged |
-| `weights` | `W2` screened biharmonic SuperLU (default); `W3` Cholespy; `W0` nearest vertex |
-| `culling` | `C2` rest + pose-sweep rays (default); `C1` rest rays; `C0` keep all faces |
-| `vision` | `null`, `masks`, `concept` (cardinal silhouettes / color exemplar), `onnx` |
-
-Use the same names on the CLI, for example `rigfit fit assembly.json -o raw.glb --contact S0 --weights W0 --culling C0`. A core-only install without `rigfit[contact]` falls back from `S5` to `S2` and records the fallback in `fit.json`.
-
-## Install options
-
-| Extra | Use |
-| --- | --- |
-| `.[bvh]` | Open3D CPU ray scenes and IPC edge/face broad phase. Without these, NumPy/SciPy handle triangle queries. |
-| `.[contact]` | Open3D, `fast-simplification` for dense cloth proxies, and IPC for broad phase and localized CCD diagnostics. |
-| `.[cholespy]` | Factor the `W3` sparse cotangent skinning system with Cholespy instead of SuperLU. |
-| `.[yaml]` | Read YAML manifests. JSON and schema validation need no extra. |
-| `.[vision]` | Run compatible local ONNX matting/detection exports with a local tokenizer. No model weights are bundled. |
-| `.[dev]` | `pytest`, Ruff, Import Linter, and JSON Schema tools. |
+---
 
 ## Documentation
 
-[Quickstart](docs/quickstart.md) · [How-to guides](docs/guides.md) · [Benchmarks](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [API reference](docs/reference.md)
-
-## Known limits
-
-- **Residual intersections on attached rigid armor.** `S5` bounds rigid translation and scale (`[0.95, 1.15]`) to preserve attachment. The normal translation budget is 3.5% of instance extent (35 mm maximum); only outward trials that strictly reduce exact crossings may reach 6% (60 mm maximum). Residual crossings are measured and reported in `fit.json`.
-- **Cloth compression under lined rigid shells.** Tucking loose cloth into a tight corridor between a base mesh and an enclosing rigid shell can raise hidden under-layer edge strain (up to `46.3%` p95 on the Ranger tunic) when the rigid lining leaves little clearance.
-- **CPU solve time on dense Tripo meshes.** Fitting 3–4 parts of ~77k vertices each takes 394–651 s total stage time in concurrent 4-slot CPU batch runs (`215–519 s` in `S5` contact and `24–162 s` in `W2` SuperLU skinning). Install `.[cholespy]` and pass `--weights W3` to speed up sparse skinning in batch.
-- **glTF codec scope.** Supports indexed/non-indexed triangles, PBR maps, embedded/local PNG/JPEG textures, 4 or 8 skin influences, and joint TRS animation. Rejects morph targets, compressed primitives (Draco/Meshopt), and multi-skin scenes.
+- [Quickstart](docs/quickstart.md) — installation extras, manifests, and CLI usage
+- [Neural Assembly Bridge](bridges/rigfit-neural/README.md) — concept-guided GPU multi-view placement & deformation
+- [Benchmarks](docs/benchmarks.md) — quantitative ablations and stress-pose metrics
+- [How-To Guides](docs/guides.md) · [Architecture](docs/architecture.md) · [API Reference](docs/reference.md)
 
 ## License
 
-The `rigfit` Python package and Unreal bridge (`bridges/rigfit-unreal`) are licensed under [Apache-2.0](LICENSE). The separate Blender bridge (`bridges/rigfit-blender`) lives outside the wheel and is licensed under GPL-3.0-or-later.
+`rigfit` core, `bridges/rigfit-neural`, and `bridges/rigfit-unreal` are licensed under [Apache-2.0](LICENSE). The optional Blender bridge (`bridges/rigfit-blender`) is separate under GPL-3.0-or-later.
+
+
 

@@ -85,6 +85,36 @@ def _outside(surface, x, direction, gap):
         best[j], x[ids[j]] = distance[j], q[good]
 
 
+def _solve_spd(a_csr, b, *, x0=None, tol=1e-5, maxiter=200):
+    """Exact splu on small systems; warm-started Jacobi block-PCG on large SPD Laplacians."""
+    if a_csr.shape[0] <= 4000:
+        return splu(a_csr.tocsc()).solve(b)
+    inv_diag = (1.0 / np.maximum(a_csr.diagonal(), 1e-12))[:, None]
+    x = b * inv_diag if x0 is None else np.array(x0, dtype=float, copy=True)
+    r = b - a_csr @ x
+    bnorm = np.maximum(np.linalg.norm(b, axis=0), 1e-12)
+    if float((np.linalg.norm(r, axis=0) / bnorm).max()) <= tol:
+        return x
+    z = r * inv_diag
+    p = z.copy()
+    rz = np.sum(r * z, axis=0, keepdims=True)
+    for it in range(1, maxiter + 1):
+        ap = a_csr @ p
+        pap = np.maximum(np.sum(p * ap, axis=0, keepdims=True), 1e-30)
+        alpha = rz / pap
+        x += alpha * p
+        r -= alpha * ap
+        if it % 5 == 0 and float((np.linalg.norm(r, axis=0) / bnorm).max()) <= tol:
+            return x
+        z = r * inv_diag
+        rz_new = np.sum(r * z, axis=0, keepdims=True)
+        p = z + (rz_new / np.maximum(rz, 1e-30)) * p
+        rz = rz_new
+    if float((np.linalg.norm(r, axis=0) / bnorm).max()) <= 1e-3:
+        return x
+    return splu(a_csr.tocsc()).solve(b)
+
+
 def yield_under_shell(ctx, part, contact, shell, axis, *, outer_layers=0, material=None):
     """Return contact on the original render topology, using welded material constraints."""
     mesh = contact.mesh
@@ -182,7 +212,8 @@ def yield_under_shell(ctx, part, contact, shell, axis, *, outer_layers=0, materi
     if not active.any():
         return contact
     lap = sparse.diags(np.asarray(adj.sum(1)).ravel()) - adj
-    solve = splu((sparse.eye(len(rest)) + lap).tocsr()[active][:, active].tocsc()).solve
+    system = (sparse.eye(len(rest)) + lap).tocsr()[active][:, active].tocsr()
+    small_solver = splu(system.tocsc()).solve if system.shape[0] <= 4000 else None
     goals = x.copy()
     border = (~measured) & (need > 0)
     cap = np.full(len(x), np.inf)
@@ -190,17 +221,37 @@ def yield_under_shell(ctx, part, contact, shell, axis, *, outer_layers=0, materi
     cap[border] = radius[border] - need[border]
     reference = rest if material is None else material.vertices[w.first]
     fixed = lap[active][:, ~active] @ rest[~active]
+    active_edge_mask = active[edge].any(1)
+    active_edges = edge[active_edge_mask]
+    active_strength = strength[active_edge_mask]
+    active_touch = np.zeros(len(rest), bool)
+    active_touch[active_edges.ravel()] = True
+    rot_edge_mask = active_touch[edge].any(1)
+    rot_edges_global = edge[rot_edge_mask]
+    rot_nodes = np.unique(rot_edges_global)
+    rot_edges = np.searchsorted(rot_nodes, rot_edges_global)
+    rot_strength = strength[rot_edge_mask]
+    rot_a, rot_b = active_edges.T
+    ra_loc = np.searchsorted(rot_nodes, rot_a)
+    rb_loc = np.searchsorted(rot_nodes, rot_b)
+    ref_loc = reference[rot_nodes]
+    ref_diff = reference[rot_a] - reference[rot_b]
     for _ in range(8):
-        rotations = _rotations(reference, x, edge, strength)
+        rotations = _rotations(ref_loc, x[rot_nodes], rot_edges, rot_strength)
         desired = (
             0.5
-            * np.einsum("nij,nj->ni", rotations[a] + rotations[b], reference[a] - reference[b])
-            * strength[:, None]
+            * np.einsum("nij,nj->ni", rotations[ra_loc] + rotations[rb_loc], ref_diff)
+            * active_strength[:, None]
         )
         rhs = goals.copy()
-        np.add.at(rhs, a, desired)
-        np.add.at(rhs, b, -desired)
-        x[active] = solve(rhs[active] - fixed)
+        np.add.at(rhs, rot_a, desired)
+        np.add.at(rhs, rot_b, -desired)
+        b_rhs = rhs[active] - fixed
+        x[active] = (
+            small_solver(b_rhs)
+            if small_solver is not None
+            else _solve_spd(system, b_rhs, x0=x[active], tol=1e-5)
+        )
         r = np.einsum("ni,ni->n", x - origin, direction)
         x -= np.maximum(0, r - cap)[:, None] * direction
         for surface in field.surfaces:
@@ -243,6 +294,7 @@ def yield_under_shell(ctx, part, contact, shell, axis, *, outer_layers=0, materi
         rendered = mesh.with_vertices(y[w.inverse])
         return np.array([field.count(rendered), count_crossings(rendered, shell.mesh)])
 
+    orig_counts = audits(rest)
     counts, previous = audits(x), audits(safe)
     if np.any(counts > previous):
         x, counts = safe, previous
@@ -291,6 +343,21 @@ def yield_under_shell(ctx, part, contact, shell, axis, *, outer_layers=0, materi
             collisions = audits(trial)
             if np.all(collisions <= baseline) and collisions.sum() < counts.sum():
                 x, counts = trial, collisions
+                if not counts.any():
+                    break
+    # Never let yielding under a tight shell blow up inner-body bleed-through crossings.
+    body_limit = max(orig_counts[0] + 128, int(orig_counts[0] * 1.25))
+    if orig_counts[0] > 0 and counts[0] > body_limit:
+        best_x, best_c = rest, orig_counts
+        for alpha in (0.75, 0.5, 0.25, 0.125):
+            cand = _damp_inversions(rest, rest + alpha * (x - rest), reference, w.faces)
+            c_cand = audits(cand)
+            if c_cand[0] <= body_limit and c_cand.sum() <= counts.sum():
+                best_x, best_c = cand, c_cand
+                break
+        if best_x is rest:
+            return contact
+        x, counts = best_x, best_c
     attrs = dict(mesh.attributes)
     if "NORMAL" in attrs or "TANGENT" in attrs:
         frames = _rotations(rest, x, edge)[w.inverse]

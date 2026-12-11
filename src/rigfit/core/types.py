@@ -130,6 +130,7 @@ class Mesh:
     attributes: Mapping[str, NDArray] = field(default_factory=dict)
     materials: tuple[Material, ...] = ()
     material_ids: NDArray | None = None
+    _extent: float | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         v = _array(self.vertices, float)
@@ -170,7 +171,11 @@ class Mesh:
 
     @property
     def extent(self) -> float:
-        return float(np.ptp(self.vertices, axis=0).max())
+        ext = self._extent
+        if ext is None:
+            ext = float(np.ptp(self.vertices, axis=0).max())
+            object.__setattr__(self, "_extent", ext)
+        return ext
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -464,6 +469,7 @@ class StageContext:
     config: FitConfig
     yieldable: tuple[str, ...] = ()
     lined_supports: tuple[str, ...] = ()
+    observations: VisionResult | None = None
 
     @property
     def scale(self):

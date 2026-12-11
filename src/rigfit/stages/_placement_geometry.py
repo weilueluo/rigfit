@@ -177,13 +177,13 @@ def _ring_widths(body, center, world, section, prior_surfaces, region, eps):
     return widths
 
 
-def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=(), region=None):
+def _cavity_measure(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=(), region=None):
     if (
         part.enclose is False
         or part.mode in ("paired_rigid", "socket", "hinge")
         or (part.enclose is not True and part.mode in ("seat", "laid_on"))
     ):
-        return False, 0.0, 0.0
+        return False, 0.0, 0.0, False
     axis = ctx.target.axis if ctx.target.joint is not None else ctx.up
     if part.mode == "single_boot" or not axis.any():
         axis = ctx.up
@@ -250,27 +250,46 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=()
                 if new_a.any() and new_b.any() and _surround(a | b):
                     cage.extend((i, j))
         cage = sorted(set(cage))
-    if len(cage) >= 2:
+    is_cage = len(cage) >= 2
+    if is_cage:
         sections.extend(cage)
     if len(sections) < 2:
-        return False, 0.0, 0.0
+        return False, 0.0, 0.0, False
     prior_surfaces = tuple(s for s in prior_surfaces if s.mesh.name not in ctx.yieldable)
     diameter_gap = 2 * ctx.scale * ctx.shell_gap_ratio
-    # Size only against a local, anatomically referenced ring. A long hem
-    # must never turn a detected cavity into an external seat.
+    # Size each cavity ring against its height-matched anatomical slice on the body
+    # rather than comparing narrow waists/collars against the widest torso cross-section.
     if ctx.target.joint is not None:
         center = ctx.target.center + ((center - ctx.target.center) @ axis) * axis
     relative = ctx.target.points - center
-    along = abs(relative @ axis)
-    section = relative[along <= np.quantile(along, 0.4)]
+    along = relative @ axis
+    abs_along = abs(along)
+    base_section = relative[abs_along <= np.quantile(abs_along, 0.4)]
     if prior_surfaces and region is None:
         region = _region(ctx, part)[2].max()
-    widths = _ring_widths(body, center, world, section, prior_surfaces, region, ctx.scale * 1e-8)
+    z_lo, z_hi = np.quantile(along, [0.05, 0.95])
+    z_span = float(z_hi - z_lo)
+    ring_fracs = np.array([0.25, 0.4, 0.55, 0.7, 0.82])
+    rigid_shell = part.mode == "rigid" and not is_cage
+    ring_q = 0.74 if rigid_shell else 0.60
     diam = d[sections, :16] + d[sections, 16:]
     estimates = []
     for i, ring in zip(sections, diam):
+        if z_span > ctx.scale * 1e-4 and len(ctx.target.points) >= 32:
+            z_target = z_lo + ring_fracs[i] * z_span
+            local_mask = abs(along - z_target) <= max(0.22 * z_span, ctx.scale * 1e-4)
+            if local_mask.sum() >= 12:
+                ring_center = center + z_target * axis
+                ring_section = ctx.target.points[local_mask] - ring_center
+            else:
+                ring_center, ring_section = center, base_section
+        else:
+            ring_center, ring_section = center, base_section
+        widths = _ring_widths(
+            body, ring_center, world, ring_section, prior_surfaces, region, ctx.scale * 1e-8
+        )
         valid = np.isfinite(ring) & np.isfinite(widths) & (ring > surface.scale * 1e-6)
-        if i in cage:
+        if is_cage and i in cage:
             mask = ok[i] & inward[i]
             both = mask[:16] & mask[16:] & valid
             if both.any():
@@ -282,14 +301,26 @@ def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=()
                 )
             continue
         if valid.sum() >= 4:
-            estimates.append(np.quantile((widths[valid] + diameter_gap) / ring[valid], 0.85))
+            estimates.append(np.quantile((widths[valid] + diameter_gap) / ring[valid], ring_q))
     right = unit(np.cross(ctx.up, ctx.forward))
     lateral = np.abs(world @ right) > 0.9
     frontal = np.abs(world @ ctx.forward) > 0.9
     openings = 0.0
     if abs(axis @ ctx.up) > 0.7 and lateral.any() and frontal.any():
         openings = float(ok[-2:, frontal].mean() - ok[-2:, lateral].mean())
-    return True, float(np.median(estimates)) if estimates else 0.0, openings
+    val = (
+        float(np.quantile(estimates, 0.75) if rigid_shell else np.median(estimates))
+        if estimates
+        else 0.0
+    )
+    return True, val, openings, is_cage
+
+
+def _cavity(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=(), region=None):
+    return _cavity_measure(ctx, part, surface, body, pivot, rotation, center, prior_surfaces, region)[:3]
+
+
+_DEFAULT_CAVITY = _cavity
 
 
 def _aperture(ctx, part, surface, body, pivot, rotation, center, prior_surfaces=(), region=None):
@@ -336,7 +367,7 @@ def support_level(surfaces, center, n, points, region):
 
 def seat_chain(ctx, mesh, xyz, centerline, knots, arc, s, seg, support):
     """Transport a seat along the tapered support, then locate each island's underside."""
-    body = Surface(ctx.body)
+    body = Surface.cached(ctx.body)
     gap = ctx.scale * ctx.config.gap_ratio
     tangents = unit(np.diff(knots, axis=0))
     joint_axis = unit(np.vstack((tangents[0], tangents[1:] + tangents[:-1], tangents[-1])))
@@ -381,9 +412,11 @@ def _arch_scale(
     ):
         return scale, 0.0
     site = center + (height - scale * (roof - z)) * normal
+    if not body.inside(site[None])[0]:
+        return scale, 0.0
     target_width = body.rays(np.tile(site, (2, 1)), [side, -side]).sum()
     if np.isfinite(target_width):
-        scale *= np.clip((target_width + 2 * gap) / (scale * widths.sum()), 1, 1.35)
+        scale *= np.clip((target_width + 2 * gap) / (scale * widths.sum()), 0.82, 1.25)
     return scale, depth / max(np.ptp(cloud @ n), np.finfo(float).tiny)
 
 
@@ -434,7 +467,7 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
     pivot = (v.max(0) + v.min(0)) / 2
     points = _sample(v - pivot, 4096)
     tree = cKDTree(v - pivot)
-    shell, body = Surface(mesh), Surface(ctx.body)
+    shell, body = Surface.cached(mesh), Surface.cached(ctx.body)
     gap = ctx.scale * ctx.config.gap_ratio
     axis = unit(target.axis)
     if not axis.any():
@@ -450,7 +483,7 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
     elif target.joint is not None:
         support_axes = tuple(n for n in support_axes if abs(n @ axis) < np.sqrt(0.5))
     if prior_surfaces is None:
-        prior_surfaces = tuple(Surface(m) for m in ctx.colliders[1:])
+        prior_surfaces = tuple(Surface.cached(m) for m in ctx.colliders[1:])
     lower = [s for s in prior_surfaces if s.mesh.name in part.over]
     relief = [
         sum(_hang_relief(s, up, n) for s in lower if s.mesh.name in ctx.lined_supports)
@@ -505,13 +538,24 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
                 # determine where the shaft sits on the limb.
                 shaft, widths, toe, height = _shaft((v - pivot) @ r.T, basis)
                 valid = widths > mesh.extent * 1e-8
+                shaft_s = (
+                    float(np.quantile((target_widths[valid] + 2 * gap) / widths[valid], 0.75))
+                    if valid.any()
+                    else 0.0
+                )
                 s = max(
-                    np.max((target_widths[valid] + 2 * gap) / widths[valid], initial=0),
+                    shaft_s,
                     np.ptp(target_height) / max(np.ptp(height), mesh.extent * 1e-8),
                 )
-            enclosed, floor, openings = _cavity(
-                ctx, part, shell, body, pivot, r, center, prior_surfaces, region
-            )
+            if _cavity is _DEFAULT_CAVITY:
+                enclosed, floor, openings, is_cage = _cavity_measure(
+                    ctx, part, shell, body, pivot, r, center, prior_surfaces, region
+                )
+            else:
+                enclosed, floor, openings = _cavity(
+                    ctx, part, shell, body, pivot, r, center, prior_surfaces, region
+                )
+                is_cage = False
             hanging = (
                 cloth
                 and sizes[0] > mesh.extent * 1e-8
@@ -521,8 +565,8 @@ def prior(ctx, part, mesh, *, return_support=False, prior_surfaces=None):
             )
             if hanging:
                 s = ext[0] / sizes[0]
-            if enclosed:
-                s = max(floor, s)
+            if enclosed and floor > 0:
+                s = max(floor, 0.5 * s) if (not cloth or is_cage) else max(floor, s)
             if not np.isfinite(s) or s <= 0:
                 continue
             aspect = np.linalg.norm(((s * sizes - ext) / region)[: 2 if hanging else 3])

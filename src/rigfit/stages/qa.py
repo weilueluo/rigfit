@@ -31,6 +31,8 @@ def _used(m):
     used = np.unique(m.faces)
     if not len(used):
         raise ValueError("QA needs at least one referenced triangle")
+    if len(used) == len(m.vertices):
+        return m
     return Mesh(m.vertices[used], np.searchsorted(used, m.faces), m.name)
 
 
@@ -186,7 +188,10 @@ def _contain(surface, m):
     w = weld(m.vertices, m.faces, tolerance=m.extent * 1e-6)
     ids = components(Mesh(w.vertices, w.faces))
     count = np.bincount(ids)
-    wn = surface.winding(w.vertices)
+    if surface.scene is not None and surface._sign_topology[1]:
+        wn = surface.inside(w.vertices).astype(float)
+    else:
+        wn = surface.winding(w.vertices)
     mean, frac = (np.bincount(ids, weights=x) / count for x in (wn, wn > 0.5))
     return [
         {
@@ -200,7 +205,7 @@ def _contain(surface, m):
 
 
 def containment(inner, outer):
-    return _contain(Surface(_used(inner)), _used(outer))
+    return _contain(Surface.cached(_used(inner)), _used(outer))
 
 
 def layer_stack(layers, *, reference_body=None, body_culled=False, perturb_ratio=1e-8):
@@ -212,7 +217,7 @@ def layer_stack(layers, *, reference_body=None, body_culled=False, perturb_ratio
         raise ValueError("missing base layer")
     if reference_body is not None:
         meshes[next(iter(meshes))] = _used(reference_body)
-    surfaces = {k: Surface(m) for k, m in meshes.items()}
+    surfaces = {k: Surface.cached(m) for k, m in meshes.items()}
     rows, depths, swallowed = [], [], set()
     for a, b in combinations(meshes, 2):
         inner, outer = meshes[a], meshes[b]
@@ -226,7 +231,7 @@ def layer_stack(layers, *, reference_body=None, body_culled=False, perturb_ratio
             if perturb_ratio
             else raw
         )
-        inside = surface.winding(outer.vertices) > 0.5
+        inside = surface.inside(outer.vertices)
         p = outer.vertices[inside]
         d = np.linalg.norm(p - surface.closest(p).points, axis=1) * 1000 if len(p) else np.empty(0)
         d = d[d > 0]

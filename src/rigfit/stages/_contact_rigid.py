@@ -33,7 +33,7 @@ def _lining_samples(mesh, axis, gap):
     directions = np.cos(phi)[:, None] * basis + np.sin(phi)[:, None] * np.cross(axis, basis)
     levels = np.quantile(mesh.vertices @ axis, [0.01, 0.99])
     heights = np.repeat(np.linspace(*levels, 20), len(phi))
-    surface = Surface(mesh)
+    surface = Surface.cached(mesh)
     origin = _origins(surface, axis, heights)
     if origin is None:
         return mesh.vertices[:0]
@@ -137,9 +137,12 @@ def material_patch(field, moving, obstacles, gap):
 
 
 def _system(field, mesh, pivot, obstacles, gap, extent):
-    moving = _Simplices(Surface(mesh), edges(mesh.faces))
+    moving = _Simplices(Surface.cached(mesh), edges(mesh.faces))
     points, reciprocal, _ = material_patch(field, moving, obstacles, gap)
     lever = points - pivot
+    # Identify inner-facing material samples once so floating-armor attraction never
+    # shrinks the outer decorative shell of solid plates or armor.
+    mat_normals = moving.surface.closest(points).normals
 
     def evaluate(p):
         t, angle, log_s = p[:3] * extent, p[3:6], p[6]
@@ -168,6 +171,20 @@ def _system(field, mesh, pivot, obstacles, gap, extent):
             j = np.vstack((j, jac[support], jac[support]))
             b = np.r_[b, deficit[support], min(0.0, deficit[support] + gap / extent)]
             w = np.r_[w, 2.0, 2.0]
+        # Gently draw genuinely floating inner-facing rigid armor onto its support;
+        # dormant below 4*gap so closely seated panels keep exact support-plane equilibrium.
+        n_mat = len(points)
+        mat_sd = sd[:n_mat]
+        inward = np.einsum("ni,ni->n", mat_normals @ r.T, normal[:n_mat]) < -0.2
+        floating = inward & (mat_sd > 4.0 * gap) & (mat_sd < 0.35 * extent)
+        if floating.any():
+            f_idx = np.flatnonzero(floating)
+            keep_n = max(1, (len(f_idx) * 2) // 5)
+            close_f = f_idx[np.argsort(mat_sd[f_idx], kind="stable")[:keep_n]]
+            pull = np.minimum((mat_sd[close_f] - 4.0 * gap) / extent, 0.10)
+            j = np.vstack((j, jac[close_f]))
+            b = np.r_[b, -pull]
+            w = np.r_[w, np.full(len(close_f), 3.0 / len(close_f))]
         jw = j.T * w
         return w @ (b * b), jw @ j, jw @ b, np.maximum(0, deficit).max()
 
@@ -240,7 +257,7 @@ def fit_instances(
     def pose(p, bound=limit):
         p = projection @ p
         t = bounded_translation(p[:3] * extent, bound)
-        angle, log_s = _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.95), np.log(max_scale))
+        angle, log_s = _ball(p[3:6], np.deg2rad(6)), np.clip(p[6], np.log(0.82), np.log(max_scale))
         if ceiling is not None:
             # A single downward translation preserves both proper similarity and reflection.
             scale = np.exp(log_s)
@@ -300,7 +317,16 @@ def fit_instances(
                 break
         else:
             break
-    initial = np.array([field.count(m) for m in meshes])
+    mesh_edges = [edges(m.faces) for m in meshes]
+    part_surfs = [Surface.cached(m) if len(m.faces) >= 500 else None for m in meshes]
+    initial = np.array(
+        [
+            field.count_rigid(ps, me, m.vertices, pivot, np.eye(3), 1.0, np.zeros(3))
+            if ps is not None and ps.scene is not None
+            else field.count(m, me)
+            for m, me, ps, pivot in zip(meshes, mesh_edges, part_surfs, pivots)
+        ]
+    )
 
     def output(p):
         res = []
@@ -313,14 +339,35 @@ def fit_instances(
             res.append((v, t, angle, scale))
         return res
 
+    audit_cache = {tuple(np.zeros(7)): initial}
+
     def audit(p):
-        return np.array([field.count(Mesh(v, m.faces)) for (v, *_), m in zip(output(p), meshes)])
+        key = tuple(np.round(p, 9))
+        cached = audit_cache.get(key)
+        if cached is not None:
+            return cached
+        val = np.array(
+            [
+                field.count_rigid(ps, me, v, pivot, so3_exp(angle), scale, t)
+                if ps is not None and ps.scene is not None
+                else field.count(Mesh(v, m.faces), me)
+                for (v, t, angle, scale), m, me, ps, pivot in zip(
+                    output(p), meshes, mesh_edges, part_surfs, pivots
+                )
+            ]
+        )
+        audit_cache[key] = val
+        return val
 
     p = state[1]
     counts = audit(p)
     if (counts > initial).any() or (initial.any() and counts.sum() > 0):
         best_p, best_state = np.zeros(7), evaluate(np.zeros(7))
         best = (initial.sum(), best_state[-1], best_state[0])
+        if (counts <= initial).all():
+            cand_key = (counts.sum(), state[-1], state[0])
+            if cand_key < best:
+                best, best_p, best_state = cand_key, p, state
 
         def consider(trial, extended=False):
             nonlocal best, best_p, best_state
@@ -339,18 +386,49 @@ def fit_instances(
                 field.ordered_sample(v)[0].min() > 2 * gap for v, *_ in output(trial)
             ):
                 return
+            trial_scale = float(np.exp(trial[6]))
+            if (
+                trial_scale > 1.02
+                and count.sum() > 0
+                and initial.sum() > 0
+                and count.sum() > initial.sum() * max(0.0, 1.0 - 2.5 * (trial_scale - 1.0))
+            ):
+                return
             value = evaluate(trial)
             key = (count.sum(), value[-1], value[0])
             if key < best:
                 best, best_p, best_state = key, trial, value
 
+        def consider_batch(trials):
+            ranked = []
+            seen = set()
+            for trial, ext in trials:
+                if trial is None:
+                    continue
+                key = tuple(np.round(trial, 9))
+                if key in seen:
+                    continue
+                seen.add(key)
+                val = evaluate(trial)
+                ranked.append((val[-1], val[0], trial, ext))
+            ranked.sort(key=lambda row: (row[0], row[1]))
+            for _, _, trial, ext in ranked:
+                consider(trial, extended=ext)
+                if best[0] == 0:
+                    break
+
+        batch = []
         for alpha in (1, 0.75, 0.5, 0.25):
-            consider(pose(alpha * p) if ceiling is not None else alpha * p)
+            batch.append((pose(alpha * p) if ceiling is not None else alpha * p, False))
         if lined and sagittal is not None:
             front = unit(np.cross(sagittal.side, axis))
-            for size in (1, (1 + max_scale) / 2, max_scale):
+            for size in (0.94, 1.0, 1.04, 1.08):
                 for shift in (-transverse, 0.0, transverse):
-                    consider(pose(np.r_[shift * front / extent, p[3:6], np.log(size)]))
+                    batch.append((pose(np.r_[shift * front / extent, p[3:6], np.log(size)]), False))
+        # Only test uniform tightening when the rigid shell is genuinely floating off support.
+        if all(np.quantile(field.ordered_sample(m.vertices)[0], 0.50) > 4.0 * gap for m in meshes):
+            for shrink in (-0.06, -0.03):
+                batch.append((pose(np.r_[p[:6], np.log1p(shrink)]), False))
         if initial.any():
             normals = []
             for m, mirror in zip(meshes, mirrors):
@@ -358,11 +436,18 @@ def fit_instances(
                 normals.append(mirror[:3, :3] @ ((np.maximum(gap - sd, 0)[:, None] * n).sum(0)))
             outward = unit(projection[:3, :3] @ np.sum(normals, axis=0))
             for frac in (0.5, 1.0):
-                for shift, scale in ((0, 0.12), (expanded / extent, 0), (expanded / extent, 0.06)):
-                    consider(
-                        pose(frac * np.r_[shift * outward, np.zeros(3), np.log1p(scale)], expanded),
-                        extended=frac * shift * extent > limit,
+                for shift, scale in ((0, 0.06), (0, 0.12), (expanded / extent, 0), (expanded / extent, 0.04)):
+                    batch.append(
+                        (
+                            pose(
+                                frac * np.r_[shift * outward, np.zeros(3), np.log1p(scale)],
+                                expanded,
+                            ),
+                            frac * shift * extent > limit,
+                        )
                     )
+        consider_batch(batch)
+        if initial.any():
             # A stationary sample objective can still straddle a long exact
             # crossing strip. Poll nearby similarities, not individual vertices.
             if best[0] > initial.sum() / 2 and sagittal is not None:
@@ -371,30 +456,33 @@ def fit_instances(
                 delta[1, :3] = 0.5 * limit / extent * axis
                 delta[2, 3:6] = np.deg2rad(3) * sagittal.side
                 delta[3, 6] = np.log(1.05)
+                poll = []
+                origin = best_p
                 for d in delta:
-                    origin = best_p
                     for sign in (-1, 1):
-                        consider(pose(origin + sign * d))
+                        poll.append((pose(origin + sign * d), False))
+                consider_batch(poll)
             if ceiling is not None and not fixed and best[0]:
                 # If the tip straddles the cap, trade remaining axial travel for
                 # radial clearance without raising *any* vertex past the cap.
-                t = best_p[:3] * extent
-                tips = np.array(
-                    [
-                        (arm @ (so3_exp(mirror[3:6, 3:6] @ best_p[3:6]).T @ vertical)).max()
-                        for (arm, _), mirror in zip(rims, mirrors)
-                    ]
-                )
                 bases = np.array([base for _, base in rims])
-                if (tips > 0).all() and (
-                    bases + t @ vertical + np.exp(best_p[6]) * tips > cap
-                ).any():
-                    horizontal = t - (t @ vertical) * vertical
-                    drop = np.sqrt(max(0, expanded**2 - horizontal @ horizontal))
-                    t = bounded_translation(horizontal - drop * vertical, expanded)
-                    scale = min((cap - bases - t @ vertical) / tips)
-                    if scale >= 0.95:
-                        consider(pose(np.r_[t / extent, best_p[3:6], np.log(scale)], expanded))
+                for cand_p in (best_p, p):
+                    t = cand_p[:3] * extent
+                    tips = np.array(
+                        [
+                            (arm @ (so3_exp(mirror[3:6, 3:6] @ cand_p[3:6]).T @ vertical)).max()
+                            for (arm, _), mirror in zip(rims, mirrors)
+                        ]
+                    )
+                    if (tips > 0).all() and (
+                        bases + t @ vertical + np.exp(cand_p[6]) * tips > cap
+                    ).any():
+                        horizontal = t - (t @ vertical) * vertical
+                        drop = np.sqrt(max(0, expanded**2 - horizontal @ horizontal))
+                        t = bounded_translation(horizontal - drop * vertical, expanded)
+                        scale = min((cap - bases - t @ vertical) / tips)
+                        if scale >= 0.95:
+                            consider(pose(np.r_[t / extent, cand_p[3:6], np.log(scale)], expanded))
         p, state = best_p, best_state
     if lined and axis.any() and sagittal is not None and len(meshes) == 1 and initial.any():
         # An edge count cannot distinguish an isolated shoulder witness from a whole
@@ -409,11 +497,14 @@ def fit_instances(
                     + np.exp(trial[6]) * (lining @ so3_exp(trial[3:6]).T)
                 )
                 sd = field.ordered_sample(q)[0]
-                return np.clip(gap - sd, 0, max(4 * gap, extent * 1e-6)).mean()
+                pen = np.clip(gap - sd, 0, max(4 * gap, extent * 1e-6)).mean()
+                flt = np.clip(sd - 4 * gap, 0, max(12 * gap, extent * 1e-6)).mean()
+                bloat = max(0.0, float(trial[6])) * max(gap, extent * 1e-6)
+                return float(pen + 0.12 * flt + 0.35 * bloat)
 
             choices = [(clearance(p), p)]
             front = unit(np.cross(sagittal.side, axis))
-            for size in (1, (1 + max_scale) / 2, max_scale):
+            for size in (0.94, 0.98, 1.0, 1.04, 1.08):
                 for shift in (-transverse, 0, transverse):
                     for tilt in (-6, -3, 0, 3, 6):
                         trial = pose(
@@ -425,8 +516,16 @@ def fit_instances(
                         )
                         if trial is not None:
                             choices.append((clearance(trial), trial))
-            for _, trial in sorted(choices, key=lambda row: row[0]):
-                if trial is p or np.all(audit(trial) <= initial):
+            for _, trial in sorted(choices, key=lambda row: row[0])[:8]:
+                if trial is p:
+                    break
+                c_trial = audit(trial)
+                trial_scale = float(np.exp(trial[6]))
+                if np.all(c_trial <= initial) and not (
+                    trial_scale > 1.02
+                    and c_trial.sum() > 0
+                    and c_trial.sum() > initial.sum() * max(0.0, 1.0 - 2.5 * (trial_scale - 1.0))
+                ):
                     p, state = trial, evaluate(trial)
                     break
             if ceiling is not None:
@@ -443,20 +542,25 @@ def fit_instances(
                     # sacrificing the lining to clear an unrelated lower-body witness.
                     start = p.copy()
                     best = (tip, clearance(p), 0.0)
+                    rim_cands = []
                     for tilt in (0, -2, 2, -4, 4, -6, 6):
                         for shift in (0, -0.5 * transverse, 0.5 * transverse):
                             trial = start.copy()
                             trial[3:6] += np.deg2rad(tilt) * sagittal.side
                             trial[:3] += shift * front / extent
                             trial = pose(trial)
-                            if trial is None:
-                                continue
-                            crosses = upper(trial)
-                            if crosses >= tip:
-                                continue
-                            key = (crosses, clearance(trial), np.linalg.norm(trial - start))
-                            if key < best and np.all(audit(trial) <= initial):
-                                p, state, best = trial, evaluate(trial), key
+                            if trial is not None:
+                                rim_cands.append((clearance(trial), np.linalg.norm(trial - start), trial))
+                    rim_cands.sort(key=lambda row: (row[0], row[1]))
+                    for clear_val, dist_val, trial in rim_cands[:8]:
+                        crosses = upper(trial)
+                        if crosses >= tip:
+                            continue
+                        key = (crosses, clear_val, dist_val)
+                        if key < best and np.all(audit(trial) <= initial):
+                            p, state, best = trial, evaluate(trial), key
+                            if crosses == 0:
+                                break
     if ground is not None and np.any(p):
         # Preserve the measured distal support after rotation and scaling. A
         # projected similarity still has to satisfy both attachment and exact
@@ -487,12 +591,72 @@ def fit_instances(
             rank = (count.sum(), value[-1], value[0])
             if rank < key:
                 p, state, key = trial, value, rank
+    fitted = output(p)
+    aniso = (1.0, 1.0)
+    if (
+        enclosed
+        and not lined
+        and not fixed
+        and len(meshes) == 1
+        and sagittal is not None
+        and axis.any()
+    ):
+        v0, t0, angle0, scale0 = fitted[0]
+        m0, me0 = meshes[0], mesh_edges[0]
+        sd0 = field.ordered_sample(v0)[0]
+        if np.quantile(sd0, 0.65) > 4.5 * gap:
+            c0 = int(audit(p)[0])
+            c_lim = c0
+            pen0 = float((sd0 < gap).mean())
+            side_ax = unit(sagittal.side)
+            ax = unit(axis - (axis @ side_ax) * side_ax)
+            front_ax = unit(np.cross(ax, side_ax))
+            if ax.any() and front_ax.any():
+                ctr = pivots[0] + t0
+                basis = np.column_stack((side_ax, front_ax, ax))
+                loc = (v0 - ctr) @ basis
+                sx, sy = 1.0, 1.0
+                steps_try = (0.94, 0.88) if lined else (0.94, 0.88, 0.82)
+                for col in (0, 1):
+                    # Try progressively tighter transverse compression on floating axes only.
+                    best_s = 1.0
+                    for s_try in steps_try:
+                        cand = loc.copy()
+                        cand[:, 0] *= s_try if col == 0 else sx
+                        cand[:, 1] *= s_try if col == 1 else sy
+                        v_try = ctr + cand @ basis.T
+                        if ceiling is not None:
+                            vertical, cap = ceiling
+                            if np.quantile(v_try @ vertical, 0.98) > cap + 1e-9:
+                                continue
+                        sd_try = field.ordered_sample(v_try)[0]
+                        if (
+                            sd_try.min() < 0.75 * gap
+                            and sd_try.min() < sd0.min() - 0.5 * gap
+                        ) or float((sd_try < gap).mean()) > pen0 + 0.01:
+                            break
+                        if field.count(Mesh(v_try, m0.faces), me0) <= c_lim:
+                            best_s = s_try
+                        else:
+                            break
+                    if col == 0:
+                        sx = best_s
+                    else:
+                        sy = best_s
+                if sx < 1.0 or sy < 1.0:
+                    cand = loc.copy()
+                    cand[:, 0] *= sx
+                    cand[:, 1] *= sy
+                    v_new = ctr + cand @ basis.T
+                    fitted[0] = (v_new, t0, angle0, scale0)
+                    aniso = (sx, sy)
     result = []
-    for (v, t, angle, scale), count, (_, info) in zip(output(p), initial, systems):
+    for (v, t, angle, scale), count, (_, info) in zip(fitted, initial, systems):
         report = dict(
             **info,
             initial_crossings=int(count),
             similarity_scale=float(scale),
+            transverse_scale=list(aniso),
             translation_m=t.tolist(),
             rotation_deg=float(np.rad2deg(np.linalg.norm(angle))),
             rotation_vector=angle.tolist(),

@@ -1,10 +1,15 @@
 """Closed-set intersections on binary64 coordinates, with exact dyadic fallback."""
 
+import os
+
 import numpy as np
 from scipy.spatial import cKDTree
 
 from .topology import edges
 from .types import Mesh
+
+_IPCTK_THREADS = min(4, max(1, os.cpu_count() or 1))
+_ipctk_configured = False
 
 __all__ = [
     "coplanar_intersection",
@@ -163,18 +168,26 @@ def _box_pairs(segments, triangles):
 
 
 def _candidates(v, e, w, f):
+    global _ipctk_configured
     try:
         import ipctk
     except ImportError:
         yield from _box_pairs(v[e], w[f])
     else:
-        ipctk.set_num_threads(1)
+        if not _ipctk_configured:
+            ipctk.set_num_threads(_IPCTK_THREADS)
+            _ipctk_configured = True
         tree = ipctk.LBVH()
         tree.build(np.vstack((v, w)), e, f + len(v))
         pairs = tree.detect_edge_face_candidates()
-        for i in range(0, len(pairs), 8192):
-            chunk = pairs[i : i + 8192]
-            yield [c.edge_id for c in chunk], [c.face_id for c in chunk]
+        if not pairs:
+            return
+        ei = np.fromiter((c.edge_id for c in pairs), dtype=np.int64, count=len(pairs))
+        fi = np.fromiter((c.face_id for c in pairs), dtype=np.int64, count=len(pairs))
+        order = np.lexsort((fi, ei))
+        ei, fi = ei[order], fi[order]
+        for i in range(0, len(ei), 8192):
+            yield ei[i : i + 8192], fi[i : i + 8192]
 
 
 def crossing_pairs(a: Mesh, source_edges, b: Mesh):
@@ -182,6 +195,10 @@ def crossing_pairs(a: Mesh, source_edges, b: Mesh):
     if not len(source_edges) or not len(b.faces):
         return
     v, e, w, f = a.vertices, source_edges, b.vertices, b.faces
+    v_lo, v_hi = v.min(0), v.max(0)
+    w_lo, w_hi = w.min(0), w.max(0)
+    if (v_hi < w_lo).any() or (w_hi < v_lo).any():
+        return
     ev, fv = v[e], w[f]
     el, eh, fl, fh = ev.min(1), ev.max(1), fv.min(1), fv.max(1)
     ee = np.flatnonzero(((el <= fh.max(0)) & (eh >= fl.min(0))).all(1))

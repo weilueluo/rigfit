@@ -37,7 +37,7 @@ class Sagittal:
         off = self.center(mesh) @ self.side - self.mid
         if abs(off) >= 0.08 * max(mesh.extent, 0.1 * self.scale):
             return False
-        surf = Surface(mesh)
+        surf = Surface.cached(mesh)
         return self._error(surf, surf) < 0.025
 
     def groups(self, meshes):
@@ -56,7 +56,7 @@ class Sagittal:
                     centers[j] - target
                 ) > reach:
                     continue
-                a, b = Surface(meshes[i]), Surface(meshes[j])
+                a, b = Surface.cached(meshes[i]), Surface.cached(meshes[j])
                 if max(self._error(a, b), self._error(b, a)) < 0.025:
                     left.remove(j)
                     yield (i, j)

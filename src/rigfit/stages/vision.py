@@ -19,9 +19,12 @@ from rigfit.core.topology import unit
 from rigfit.core.types import VisionResult
 from rigfit.ports.registry import PluginUnavailable
 
+from ._vision_dense import DenseFeatureVision
+
 __all__ = [
     "BiRefNetMatting",
     "ConceptColorVision",
+    "DenseFeatureVision",
     "FalSam3Vision",
     "GroundingDinoBoxes",
     "LocalModelVision",
@@ -485,7 +488,7 @@ def coordinate_observations(parts, contexts, observations, *, duplicate_iou=0.80
         if name not in specs:
             updated[name] = obs
             continue
-        diags = {k: dict(v) for k, v in obs.diagnostics.items()}
+        diags = {k: (dict(v) if isinstance(v, dict) else v) for k, v in obs.diagnostics.items()}
         views = []
         for view in obs.views:
             key = (name, view.name)

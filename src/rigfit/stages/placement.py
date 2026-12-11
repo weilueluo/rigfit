@@ -118,7 +118,9 @@ class _Visible(_Silhouette):
         self.origins = (pixel @ np.linalg.pinv(self.mat[:, :3]).T).reshape(*self.mask.shape, 3)
         self.near = min(np.min(m.vertices @ self.ray) for m in ctx.colliders) - 3 * ctx.scale
         self.origins += self.ray * self.near
-        surfaces = obstacles if obstacles is not None else [Surface(m) for m in ctx.colliders]
+        surfaces = (
+            obstacles if obstacles is not None else [Surface.cached(m) for m in ctx.colliders]
+        )
         lo, hi = np.zeros(2, int), np.array(self.mask.shape[::-1])
         depths = [self._hits(s, np.eye(4), lo, hi) for s in surfaces]
         self.depth = np.minimum.reduce(depths) if depths else None
@@ -176,9 +178,9 @@ class _Visible(_Silhouette):
 def _concept_pose(ctx, part, placed, prior, pivot, views, lower):
     """Treat exemplar matches as positive samples, not the complete extent of a garment."""
     m, _, labels = placed
-    obstacles = tuple(Surface(o) for o in ctx.colliders)
+    obstacles = tuple(Surface.cached(o) for o in ctx.colliders)
     observed = [_Visible(ctx, v, obstacles) for v in views]
-    surface = Surface(m)
+    surface = Surface.cached(m)
     points = m.vertices[np.linspace(0, len(m.vertices) - 1, min(384, len(m.vertices)), dtype=int)]
     _, region_center, span = _region(ctx, part)
     center = apply(prior, pivot)
@@ -342,14 +344,14 @@ def _scores(ctx, views, source=None):
     dense = source is not None and len(source.faces) > 96**2
     rays = visible or dense
     raster = not dense and any(not v.visible_only for v in views)
-    obstacles = tuple(Surface(o) for o in ctx.colliders) if visible else ()
+    obstacles = tuple(Surface.cached(o) for o in ctx.colliders) if visible else ()
     observed = [
         _Visible(ctx, v, obstacles if v.visible_only else ())
         if v.visible_only or dense
         else _Silhouette(v)
         for v in views
     ]
-    source_surface = Surface(source) if rays and source is not None else None
+    source_surface = Surface.cached(source) if rays and source is not None else None
 
     def score(mesh, matrix, surface=None, *, individual=False, pair=None, spread=0.0):
         if rays:
@@ -357,7 +359,7 @@ def _scores(ctx, views, source=None):
                 pieces = pair.surfaces(matrix, spread)
             else:
                 if surface is None:
-                    surface = source_surface if mesh is source else Surface(mesh)
+                    surface = source_surface if mesh is source else Surface.cached(mesh)
                 pieces = [(surface, matrix)]
         if raster:
             xyz = apply(matrix, mesh.vertices)
@@ -555,11 +557,11 @@ def _register(
 def _depth(ctx, m, mat, views, radius):
     views = (views,) if not isinstance(views, (list, tuple)) else tuple(views)
     ray = views[0].direction
-    body = Surface(ctx.body)
+    body = Surface.cached(ctx.body)
     x = apply(
         mat, m.vertices[np.linspace(0, len(m.vertices) - 1, min(250, len(m.vertices)), dtype=int)]
     )
-    shell = Surface(transform_mesh(m, mat))
+    shell = Surface.cached(transform_mesh(m, mat))
     constraints = []
     for view in views:
         vray = view.direction
@@ -698,7 +700,7 @@ def _bilateral(ctx, fitted, keep_positions, *, side=None):
     shared = np.linalg.norm(heads[pool[0]] - heads[pool[1]]) < 0.25 * np.linalg.norm(
         sites[0] - sites[1]
     )
-    surfaces = [Surface(m) for m in ctx.colliders] if shared else []
+    surfaces = [Surface.cached(m) for m in ctx.colliders] if shared else []
     for i, (site, points) in enumerate(zip(sites, regions)):
         ids = groups == i
         c = (xyz[ids].max(0) + xyz[ids].min(0)) / 2
@@ -707,6 +709,17 @@ def _bilateral(ctx, fitted, keep_positions, *, side=None):
             points = points[lateral >= np.quantile(lateral, 0.65)]
             site = np.median(points, axis=0)
             local = xyz[ids] - c
+            # A paired mesh whose raw gap between halves was narrow gets inflated
+            # when prior() scales its total width to the whole shoulder span.
+            # Fit each split pod down to its single-side target region before seating.
+            pod_ext = np.ptp(local, axis=0)
+            side_ext = np.ptp(points, axis=0)
+            valid_ext = pod_ext > 1e-6 * ctx.scale
+            if valid_ext.any():
+                s_local = float(np.clip(np.median(side_ext[valid_ext] / pod_ext[valid_ext]), 0.65, 1.0))
+                if s_local < 0.99:
+                    local = local * s_local
+                    xyz[ids] = c + local
             vi = np.flatnonzero(ids)
             faces = fitted.faces[ids[fitted.faces].all(1)]
             surface = Surface(Mesh(local, np.searchsorted(vi, faces)))
@@ -754,6 +767,8 @@ def _materialize(ctx, part, m, mat, support=None, *, registered=False, pair=None
 
 def _observed_tops(views, up):
     for v in views:
+        if v.mask is None or v.projection is None or not v.mask.any():
+            continue
         p = v.projection
         # A rolled orthographic view still measures elevation. A tilted one does not.
         coeff = np.linalg.lstsq(p[:, :3].T, up, rcond=None)[0]
@@ -774,7 +789,7 @@ class P0:
             if ctx.yieldable and part.enclose is None:
                 pivot = (mesh.vertices.min(0) + mesh.vertices.max(0)) / 2
                 enclosed = _cavity(
-                    ctx, part, Surface(mesh), Surface(ctx.body), pivot, np.eye(3), pivot
+                    ctx, part, Surface.cached(mesh), Surface.cached(ctx.body), pivot, np.eye(3), pivot
                 )[0]
             return PlacementResult(
                 out,
@@ -784,7 +799,7 @@ class P0:
                 vertex_joints=joints,
                 enclosed=enclosed,
             )
-        prior_surfaces = tuple(Surface(m) for m in ctx.colliders[1:])
+        prior_surfaces = tuple(Surface.cached(m) for m in ctx.colliders[1:])
         mat, pivot, lower, chain_support, prior_enclosed = _prior(
             ctx, part, mesh, return_support=True, prior_surfaces=prior_surfaces
         )
@@ -808,7 +823,7 @@ class P0:
                 cap = upper_axial_cap(ctx, traverse_trunk=True)
                 tops = list(_observed_tops(views, ctx.up))
                 reason = None
-                if cap is not None and height > cap + 0.02 * ctx.scale:
+                if cap is not None and height > max(cap, prior_height) + 0.02 * ctx.scale:
                     reason = "registered upper envelope exceeds anatomical cap"
                 elif tops and height > max(prior_height, np.median(tops)) + 0.05 * ctx.scale:
                     reason = "registered upper envelope exceeds observed silhouette"
@@ -832,6 +847,40 @@ class P0:
                 enclosed=enclosed,
             )
 
+        if self.view_count and observations.diagnostics.get("provider") == "dense":
+            from ._vision_dense import align_part_dense, get_dense_scene
+
+            state_d = get_dense_scene(observations.diagnostics.get("dense_scene_id"))
+            if state_d is not None and views:
+                mat_d, sp_d, yaw_d, enc_d, fl_d, d_diag, p_views = align_part_dense(
+                    ctx,
+                    part,
+                    mesh,
+                    tuple(views),
+                    state_d,
+                    prior,
+                    pivot,
+                    lower,
+                    prior_enclosed,
+                    prior_surfaces,
+                )
+                views = list(p_views)
+                reg_ok = "fallback" not in d_diag
+                pair_d = _Pair(mesh, ctx) if part.mode == "paired_rigid" else None
+                report_d = {
+                    **details,
+                    "views": [v.name for v in p_views],
+                    "gates": dict(observations.diagnostics),
+                    "minimum_scale": float(fl_d),
+                    "yaw_degrees": float(yaw_d),
+                    **d_diag,
+                }
+                if pair_d is not None and reg_ok:
+                    report_d["bilateral_spread_m"] = float(sp_d)
+                cand_d = materialize(
+                    mat_d, registered=reg_ok, pair=pair_d, spread=sp_d if reg_ok else 0.0
+                )
+                return finish(mat_d, cand_d, report_d, enclosed=enc_d)
         if len(views) > 1 and abs(views[0].direction @ views[1].direction) > np.sin(np.deg2rad(15)):
             opposite = [v for v in views[1:] if v.direction @ views[0].direction < -np.cos(np.deg2rad(15))]
             views = [views[0], *opposite[:1]]
@@ -903,8 +952,8 @@ class P0:
             enclosed, floor, _ = _cavity(
                 ctx,
                 part,
-                Surface(mesh),
-                Surface(ctx.body),
+                Surface.cached(mesh),
+                Surface.cached(ctx.body),
                 pivot,
                 mat[:3, :3] / scale,
                 center,

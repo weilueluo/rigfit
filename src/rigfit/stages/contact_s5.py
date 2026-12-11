@@ -116,7 +116,7 @@ class _Samples:
         return need, n
 
 
-def _elastic(field, rest, f, gap, iterations, tolerance):
+def _elastic(field, rest, f, gap, iterations, tolerance, standoff=None):
     x = warm_start(field, rest, f, gap)
     warm = x
     samples = _Samples(x, f)
@@ -144,6 +144,8 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
     dual = np.zeros(len(samples.ids))
     stencil_gap = samples.matrix @ gap
     rho = 4.0
+    best_x = None
+    best_count = None
     for step in range(iterations):
         need, normal = samples.query(field, x, gap, dual)
         if need.max() <= tolerance and (step or np.array_equal(x, rest)):
@@ -156,6 +158,8 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
         band = support > 0
         band |= need[: len(x)] >= -2 * gap
         anchor = np.where(band, 0.12, 3.0)
+        if standoff is not None and standoff.any():
+            anchor = np.where(standoff & ~band, 2.0, anchor)
         rot = _rotations(rest, x, e, stiffness)
         delta = rest[a] - rest[b]
         rotated = 0.5 * np.einsum("nij,nj->ni", rot[a] + rot[b], delta)
@@ -180,14 +184,26 @@ def _elastic(field, rest, f, gap, iterations, tolerance):
         next_rho = min(64.0, 1.3 * rho)
         dual = (rho / next_rho) * np.maximum(0, dual + need)
         rho = next_rho
+        if (step + 1) % 5 == 0 and step + 1 < iterations:
+            c = field.count(Mesh(x, f), e)
+            if best_count is None or c < best_count:
+                best_count = c
+                best_x = x.copy()
+            if c == 0:
+                step += 1
+                break
     else:
         step = iterations
     if not np.array_equal(x, rest):
 
         def counts(y):
-            return np.array([field.count(Mesh(y, f))])
+            return np.array([field.count(Mesh(y, f), e)])
 
-        if not np.array_equal(warm, rest) and counts(warm)[0] < counts(x)[0]:
+        end_count = counts(x)[0]
+        if best_x is not None and best_count < end_count:
+            x = best_x
+            end_count = best_count
+        if not np.array_equal(warm, rest) and counts(warm)[0] < end_count:
             x = warm
         x = _monotone_blend(rest, x, f, counts, counts(rest), field)
     return x, step
@@ -281,24 +297,45 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
     a, b = samples.e.T
     lengths = np.linalg.norm(rest[a] - rest[b], axis=1)
 
-    def quality(y):
+    def quality(y, prev_x=None, prev_count=None, prev_sd=None):
         nonzero = lengths > 0
         strain = np.linalg.norm(y[a[nonzero]] - y[b[nonzero]], axis=1) / lengths[nonzero] - 1
-        count, nodes, hits, obs = field.audit(y, faces, samples.e)
-        depth = np.maximum(0, gap - field.ordered_sample(y)[0]).max()
+        inv = int(_inverted_faces(rest, y, faces).sum())
+        q_strain = np.quantile(abs(strain), 0.99) if len(strain) else 0
+        if prev_x is not None:
+            if inv > score[1] or q_strain > max(0.35, 1.3 * score[2]):
+                return (score[0] + 1, inv, q_strain, np.inf), None, None
+            changed = np.any(y != prev_x, axis=1)
+            if not changed.any():
+                return score, cached_audit, prev_sd
+            if int(changed.sum()) * 2 < len(y):
+                old_local = field.audit(
+                    prev_x, faces, samples.e, active=changed, vertex_dist=np.abs(prev_sd)
+                )[0]
+                sd_cand = prev_sd.copy()
+                sd_cand[changed] = field.ordered_sample(y[changed])[0]
+                new_local = field.audit(
+                    y, faces, samples.e, active=changed, vertex_dist=np.abs(sd_cand)
+                )[0]
+                if prev_count - old_local + new_local > score[0]:
+                    return (prev_count - old_local + new_local, inv, q_strain, np.inf), None, None
+                sd = sd_cand
+            else:
+                sd = prev_sd.copy()
+                sd[changed] = field.ordered_sample(y[changed])[0]
+        else:
+            sd = field.ordered_sample(y)[0]
+        audit_res = field.audit(y, faces, samples.e, vertex_dist=np.abs(sd))
+        count, nodes, hits, obs = audit_res
+        depth = np.maximum(0, gap - sd).max()
         if count:
             # Long edges can cross a small obstacle with *all* vertex distances
             # positive. Include the remaining normal exit at the exact witnesses.
             push = _witness_moves(field, y, faces, nodes, hits, obs, gap, tol)
             depth += np.linalg.norm(push, axis=1).mean()
-        return (
-            count,
-            int(_inverted_faces(rest, y, faces).sum()),
-            np.quantile(abs(strain), 0.99) if len(strain) else 0,
-            depth,
-        )
+        return (count, inv, q_strain, depth), audit_res, sd
 
-    score = quality(x)
+    score, cached_audit, cached_sd = quality(x)
     info["pre_polish_crossings"] = score[0]
 
     def improves(trial):
@@ -312,7 +349,7 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
     for sweep in range(8):
         need, n = samples.query(field, x, g, active=active)
         bad = need > tol
-        count, nodes, points, obs = field.audit(x, faces, samples.e, active)
+        count, nodes, points, obs = cached_audit
         if not (bad.any() or count):
             break
         p = samples.matrix[bad]
@@ -362,24 +399,34 @@ def _polish(field, rest, x, faces, gap, walls, carrier_data, tol, info):
             outer[mapping[front[inner]]] = x[front[inner]] + move[back[inner]]
             _restore_walls(new, outer, cr, cf, mapping, off)
         new = _damp_inversions(x, new, rest, faces)
-        candidate = quality(new)
+        candidate, cand_audit, cand_sd = quality(new, x, score[0], cached_sd)
         if not improves(candidate):
             for alpha in (0.5, 0.25):
                 trial = _damp_inversions(x, x + alpha * (new - x), rest, faces)
-                candidate = quality(trial)
+                candidate, cand_audit, cand_sd = quality(trial, x, score[0], cached_sd)
                 if improves(candidate):
                     new = trial
                     break
             else:
                 break
-        score = candidate
+        score, cached_audit, cached_sd = candidate, cand_audit, cand_sd
         active = np.any(new != x, axis=1)
         active |= (adj @ active.astype(float)) > 0
         x = new
         info["polish_sweeps"] += 1
     if score[0]:
-        trial = press_witnesses(field, rest, x, faces, samples.e, adj, walls, gap)
-        if trial is not x and improves(quality(trial)):
+        trial = press_witnesses(
+            field,
+            rest,
+            x,
+            faces,
+            samples.e,
+            adj,
+            walls,
+            gap,
+            initial_audit=cached_audit,
+        )
+        if trial is not x and improves(quality(trial, x, score[0], cached_sd)[0]):
             return trial
     return x
 
@@ -507,7 +554,7 @@ class S5:
                 current[m] = previous[m]
             else:
                 obstacle = welded_surface(m)
-                current[m] = (Surface(obstacle), edges(obstacle.faces))
+                current[m] = (Surface.cached(obstacle), edges(obstacle.faces))
         self._previous = current
         gap = ctx.scale * ctx.config.gap_ratio
         field = Field(
@@ -606,7 +653,31 @@ class S5:
             e = edges(w.faces)
             initial = field.count(Mesh(x, w.faces))
             info["initial_crossings"] = initial
-            y, steps = _elastic(field, pv, pf, pg + gap, n_iter, tol)
+            vis_views = ()
+            if ctx.observations is not None:
+                if ctx.observations.diagnostics.get("provider") == "dense":
+                    from ._vision_dense import get_dense_scene
+
+                    scene_d = get_dense_scene(ctx.observations.diagnostics.get("dense_scene_id"))
+                    vis_views = (
+                        scene_d.part_views.get(part.name, ctx.observations.views)
+                        if scene_d is not None
+                        else ctx.observations.views
+                    )
+                elif ctx.observations.views:
+                    vis_views = ctx.observations.views
+            pv_standoff = None
+            if vis_views:
+                from ._contact_standoff import standoff_anchor_mask
+
+                st_full = standoff_anchor_mask(ctx, w.vertices, w.faces, vis_views, field, gap)
+                if st_full.any():
+                    pv_standoff = st_full[cKDTree(w.vertices).query(pv)[1]] if coarse else st_full[
+                        np.arange(len(cr))
+                        if not len(pairs)
+                        else np.flatnonzero(~np.isin(np.arange(len(x)), pairs[:, 1]))
+                    ]
+            y, steps = _elastic(field, pv, pf, pg + gap, n_iter, tol, standoff=pv_standoff)
             outer = lift(pv, y, pf, cr, owner, cf) if coarse else y
             off = w.vertices - cr[mapping]
             rep = (
@@ -625,7 +696,7 @@ class S5:
             x = restore(outer)
             if coarse and initial:
                 lifted = field.count(Mesh(x, w.faces))
-                if lifted:
+                if lifted > max(20, initial // 4):
                     trial = restore(
                         continued_lift(field, pv, cr, cf, _Samples(pv, pf), pg + gap, n_iter)
                     )
@@ -637,25 +708,64 @@ class S5:
                         ratio = np.linalg.norm(y[a[valid]] - y[b[valid]], axis=1) / length[valid]
                         return np.quantile(abs(ratio - 1), 0.99)
 
+                    max_strain = max(0.35, strain(x))
                     if field.count(Mesh(trial, w.faces)) < min(lifted, initial) and strain(
                         trial
-                    ) <= max(0.35, strain(x)):
-                        x = trial
+                    ) <= max_strain:
+                        sd_x = np.maximum(0.0, field.ordered_sample(_subset(x, 2048))[0])
+                        sd_t = np.maximum(0.0, field.ordered_sample(_subset(trial, 2048))[0])
+                        med_x, med_t = float(np.median(sd_x)), float(np.median(sd_t))
+                        if med_t <= max(med_x + 0.015 * ctx.scale, 1.25 * med_x):
+                            x = trial
             x = _polish(
                 field, w.vertices, x, w.faces, gap, pairs, (cr, cf, mapping, off, rep), tol, info
             )
+            if vis_views:
+                from ._contact_standoff import refine_visual_profile
+
+                x = refine_visual_profile(
+                    ctx,
+                    part,
+                    field,
+                    w.vertices,
+                    x,
+                    w.faces,
+                    gap,
+                    pairs,
+                    (cr, cf, mapping, off, rep),
+                    vis_views,
+                    tol,
+                    info,
+                )
         initial = info["initial_crossings"]
         split = len(w.vertices) != len(mesh.vertices)
+        _counts_cache = {}
 
         def counts(y):
+            entry = _counts_cache.get(id(y))
+            if entry is not None and entry[0] is y:
+                return entry[1]
             welded = field.count(Mesh(y, w.faces))
-            return np.array(
-                [welded, field.count(Mesh(y[w.inverse], mesh.faces)) if split else welded]
+            val = np.array(
+                [
+                    welded,
+                    field.count_unwelded(y, y[w.inverse], mesh.faces, w.inverse)
+                    if split
+                    else welded,
+                ]
             )
+            _counts_cache[id(y)] = (y, val)
+            return val
 
         before = np.array(
-            [initial, field.count(Mesh(w.vertices[w.inverse], mesh.faces)) if split else initial]
+            [
+                initial,
+                field.count_unwelded(w.vertices, w.vertices[w.inverse], mesh.faces, w.inverse)
+                if split
+                else initial,
+            ]
         )
+        _counts_cache[id(w.vertices)] = (w.vertices, before)
         info["welded_initial_crossings"], info["initial_crossings"] = map(int, before)
         if rigid:
             if np.any(counts(x) > before):
@@ -711,6 +821,10 @@ class S5:
                         np.column_stack((rotated, old[:, 3])) if key == "TANGENT" else rotated
                     )
         result = replace(mesh, vertices=x[w.inverse], attributes=attrs)
-        info["rest_crossings"] = field.count(result)
+        cached_final = _counts_cache.get(id(x))
+        if cached_final is not None and cached_final[0] is x:
+            info["rest_crossings"] = int(cached_final[1][1])
+        else:
+            info["rest_crossings"] = field.count(result)
         info["converged"] = info["rest_crossings"] == 0 and violation <= tol
         return ContactReport(result, steps, violation, info)

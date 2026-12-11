@@ -386,7 +386,13 @@ class FastWindingNumber:
         self.chart_args = None
         if len(f) <= 24:
             return
-        v, inv = np.unique(v, axis=0, return_inverse=True)
+        arr = np.ascontiguousarray(v + 0.0, dtype=np.float64)
+        _, first, inv = np.unique(
+            arr.view(np.dtype((np.void, arr.shape[1] * arr.dtype.itemsize))).ravel(),
+            return_index=True,
+            return_inverse=True,
+        )
+        v = arr[first]
         f = inv.reshape(-1)[f]
         caps, boundary = _boundary_caps(f, len(v))
         if len(caps) < len(f) // 2:

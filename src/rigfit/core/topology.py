@@ -101,8 +101,15 @@ def components(mesh: Mesh, *, tolerance=0.0):
 
 
 def face_normals(vertices, faces, *, normalize=True):
-    a, b, c = np.asarray(vertices)[faces].transpose(1, 0, 2)
-    n = np.cross(b - a, c - a)
+    v = np.asarray(vertices, dtype=float)
+    f = np.asarray(faces)
+    a = v[f[:, 0]]
+    ab = v[f[:, 1]] - a
+    ac = v[f[:, 2]] - a
+    n = np.empty_like(ab)
+    n[:, 0] = ab[:, 1] * ac[:, 2] - ab[:, 2] * ac[:, 1]
+    n[:, 1] = ab[:, 2] * ac[:, 0] - ab[:, 0] * ac[:, 2]
+    n[:, 2] = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
     return unit(n) if normalize else n
 
 

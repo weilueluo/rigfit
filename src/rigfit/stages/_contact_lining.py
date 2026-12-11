@@ -3,7 +3,6 @@
 import numpy as np
 from scipy import sparse
 from scipy.optimize import minimize
-from scipy.sparse.linalg import splu
 
 from rigfit.core.topology import face_normals, unit
 
@@ -23,6 +22,8 @@ def relax_lining(
     field, shell, target, reference, goal, faces, edge, active, torso, gap, layers, rays, exterior
 ):
     """Propose material slides; the caller checks their exact contacts and material integrity."""
+    from ._contact_yield import _solve_spd
+
     rigid = Field((shell.mesh,), target)
     _, nodes, _, _ = rigid.audit(goal, faces, edge)
     movable = active.copy()
@@ -44,31 +45,91 @@ def relax_lining(
         (np.tile(strength, 2), (np.r_[a, b], np.r_[b, a])), shape=(len(goal),) * 2
     )
     lap = sparse.diags(np.asarray(adj.sum(1)).ravel()) - adj
-    solve = splu((sparse.eye(len(goal)) + lap).tocsr()[movable][:, movable].tocsc()).solve
+    system = (sparse.eye(len(goal)) + lap).tocsr()[movable][:, movable].tocsr()
     offset = goal - reference
     x = goal.copy()
-    x[movable] = reference[movable] + solve(
-        offset[movable] - lap[movable][:, ~movable] @ offset[~movable]
+    x[movable] = reference[movable] + _solve_spd(
+        system,
+        offset[movable] - lap[movable][:, ~movable] @ offset[~movable],
+        x0=offset[movable],
+        tol=1e-5,
     )
     scale = 0.01 * span
+    movable_ids = np.flatnonzero(movable)
+    local_nodes = np.unique(np.concatenate((movable_ids, a, b, f.ravel())))
+    local_movable = movable[local_nodes]
+    a_loc = np.searchsorted(local_nodes, a)
+    b_loc = np.searchsorted(local_nodes, b)
+    f_loc = np.searchsorted(local_nodes, f)
+    goal_loc = goal[local_nodes]
+    eps = 16 * np.finfo(np.float32).eps * max(s.scale for s in field.surfaces)
+    closed = all(s.is_watertight for s in field.surfaces)
 
-    def planes(points, band):
-        sd, n = field.ordered_sample(points)
-        ids = np.flatnonzero(sd < band)
-        return ids, points[ids] - sd[ids, None] * n[ids], n[ids]
+    def planes_subset(points, cand_ids, band):
+        if not len(cand_ids):
+            return np.empty(0, int), np.empty((0, 3)), np.empty((0, 3))
+        sd, n = field.ordered_sample(points[cand_ids])
+        hit = sd < band
+        ids = cand_ids[hit]
+        return ids, points[ids] - sd[hit, None] * n[hit], n[hit]
+
+    def in_over(pts):
+        if not field.over:
+            return np.zeros(len(pts), bool)
+        mask = np.zeros(len(pts), bool)
+        for k in field.over:
+            reach = field.reach(k)
+            lo, hi = field.bounds[k]
+            mask |= ((pts >= lo - reach) & (pts <= hi + reach)).all(1)
+        return mask
 
     for _ in range(6):
-        iv, pv, nv = planes(x, max(4 * gap, 0.015 * span))
-        ie, pe, ne = planes((x[a] + x[b]) / 2, 2 * gap)
-        it, pt, nt = planes(x[f].mean(1), 2 * gap)
-        o, d = rays(x)
-        ii = np.flatnonzero(torso & movable & d.any(1))
-        radius, ids = shell.raycast(o[ii], d[ii])
+        x_loc = x[local_nodes]
+        sd_loc, n_loc = field.ordered_sample(x_loc)
+        band_v = max(4 * gap, 0.015 * span)
+        iv_mask = local_movable & (sd_loc < band_v)
+        iv = np.flatnonzero(iv_mask)
+        pv = x_loc[iv] - sd_loc[iv, None] * n_loc[iv]
+        nv = n_loc[iv]
+
+        mid_e = 0.5 * (x_loc[a_loc] + x_loc[b_loc])
+        if closed:
+            he = 0.5 * np.linalg.norm(x_loc[b_loc] - x_loc[a_loc], axis=1)
+            keep_e = (np.minimum(sd_loc[a_loc], sd_loc[b_loc]) - he < 2 * gap + eps) | in_over(
+                mid_e
+            )
+            cand_e = np.flatnonzero(keep_e)
+        else:
+            cand_e = np.arange(len(a_loc))
+        ie, pe, ne = planes_subset(mid_e, cand_e, 2 * gap)
+
+        tri_f = x_loc[f_loc]
+        mid_f = tri_f.mean(1)
+        if closed:
+            hf = np.linalg.norm(tri_f - mid_f[:, None], axis=2).max(1)
+            keep_f = (sd_loc[f_loc].min(1) - hf < 2 * gap + eps) | in_over(mid_f)
+            cand_f = np.flatnonzero(keep_f)
+        else:
+            cand_f = np.arange(len(f_loc))
+        it, pt, nt = planes_subset(mid_f, cand_f, 2 * gap)
+
+        ii_global = np.flatnonzero(torso & movable)
+        o_ii, d_ii = rays(x[ii_global])
+        valid_d = d_ii.any(1)
+        ii_global, o_ii, d_ii = ii_global[valid_d], o_ii[valid_d], d_ii[valid_d]
+        radius, ids = shell.raycast(o_ii, d_ii)
         hit = np.isfinite(radius)
-        ii, radius, ids = ii[hit], radius[hit], ids[hit]
-        wall = o[ii] + radius[:, None] * d[ii]
+        ii_global, radius, ids, o_ii, d_ii = (
+            ii_global[hit],
+            radius[hit],
+            ids[hit],
+            o_ii[hit],
+            d_ii[hit],
+        )
+        ii = np.searchsorted(local_nodes, ii_global)
+        wall = o_ii + radius[:, None] * d_ii
         normal = shell.normals[ids].copy()
-        normal *= np.where(_dot(normal, d[ii]) > 0, -1.0, 1.0)[:, None]
+        normal *= np.where(_dot(normal, d_ii) > 0, -1.0, 1.0)[:, None]
         room = np.clip(field.ordered_sample(wall)[0] / max((2 + layers) * gap, 1e-30), 0, 1)
         stencil, points, directions = [], [], []
         for collider in (field, rigid):
@@ -85,55 +146,63 @@ def relax_lining(
                 stencil.extend(ns.T)
                 points.extend([p] * 3)
                 directions.extend([n] * 3)
-        wi = np.concatenate(stencil) if stencil else np.empty(0, int)
-        if len(wi):
-            wp, wn = np.vstack(points), np.vstack(directions)
-            weight = 32 / np.bincount(wi, minlength=len(x))[wi] ** 0.6
+        wi_global = np.concatenate(stencil) if stencil else np.empty(0, int)
+        if len(wi_global):
+            in_loc = np.isin(wi_global, local_nodes)
+            wi_global = wi_global[in_loc]
+            wp = np.vstack(points)[in_loc]
+            wn = np.vstack(directions)[in_loc]
+            wi = np.searchsorted(local_nodes, wi_global)
+            weight = 32 / np.bincount(wi, minlength=len(local_nodes))[wi] ** 0.6
+        else:
+            wi = np.empty(0, int)
 
         def energy(q):
-            y = x.copy()
-            y[movable] += scale * q.reshape(-1, 3)
-            u = y - goal
+            y = x_loc.copy()
+            y[local_movable] += scale * q.reshape(-1, 3)
+            u = y - goal_loc
             loss, g = 0.007 * np.sum(u * u), 0.014 * u
-            v = y[a] - y[b]
+            v = y[a_loc] - y[b_loc]
             norm = np.linalg.norm(v, axis=1)
             elong = norm - np.clip(norm, 0.83 * length, 1.22 * length)
             loss += 4 * (elong @ elong) + 0.10 * np.sum((v - fiber) ** 2)
             dv = (8 * elong)[:, None] * unit(v) + 0.20 * (v - fiber)
-            _add(g, a, dv)
-            _add(g, b, -dv)
-            a0, b0, c0 = y[f].transpose(1, 0, 2)
+            _add(g, a_loc, dv)
+            _add(g, b_loc, -dv)
+            a0, b0, c0 = y[f_loc].transpose(1, 0, 2)
             signed = _dot(np.cross(b0 - a0, c0 - a0), normals)
             residual = np.minimum(0, (signed - 0.05 * rest_area) / width)
             bad = residual < 0
             loss += 35 * (residual @ residual)
             n = normals[bad] * (70 * residual[bad] / width[bad])[:, None]
-            for ids, v0 in zip(f[bad].T, (b0 - c0, c0 - a0, a0 - b0)):
-                _add(g, ids, np.cross(v0[bad], n))
-            for nodes, p, n, k, slack in (
+            for ids_b, v0 in zip(f_loc[bad].T, (b0 - c0, c0 - a0, a0 - b0)):
+                _add(g, ids_b, np.cross(v0[bad], n))
+            for nodes_c, p_c, n_c, k_c, slack in (
                 ((iv,), pv, nv, 20, gap),
-                ((a[ie], b[ie]), pe, ne, 4, 0.5 * gap),
-                (f[it].T, pt, nt, 4, 0.5 * gap),
+                ((a_loc[ie], b_loc[ie]), pe, ne, 4, 0.5 * gap),
+                (f_loc[it].T, pt, nt, 4, 0.5 * gap),
                 ((ii,), wall, normal, 8 * (0.05 + 0.95 * room), (1 + layers) * room * gap),
             ):
-                center = sum(y[j] for j in nodes) / len(nodes)
-                residual = np.minimum(0, _dot(center - p, n) - slack)
-                loss += np.sum(k * residual**2)
-                correction = (2 * k * residual / len(nodes))[:, None] * n
-                for j in nodes:
+                if not len(p_c):
+                    continue
+                center = sum(y[j] for j in nodes_c) / len(nodes_c)
+                residual = np.minimum(0, _dot(center - p_c, n_c) - slack)
+                loss += np.sum(k_c * residual**2)
+                correction = (2 * k_c * residual / len(nodes_c))[:, None] * n_c
+                for j in nodes_c:
                     _add(g, j, correction)
             if len(wi):
                 residual = np.minimum(0, _dot(y[wi] - wp, wn) - 0.8 * gap)
                 loss += np.sum(weight * residual**2)
                 _add(g, wi, (2 * weight * residual)[:, None] * wn)
-            return loss / scale**2, g[movable].ravel() / scale
+            return loss / scale**2, g[local_movable].ravel() / scale
 
         fit = minimize(
             energy,
-            np.zeros(3 * movable.sum()),
+            np.zeros(3 * int(local_movable.sum())),
             jac=True,
             method="L-BFGS-B",
-            options={"maxiter": 24, "maxcor": 5, "ftol": 1e-12},
+            options={"maxiter": 16, "maxcor": 5, "ftol": 1e-6},
         )
         x[movable] += fit.x.reshape(-1, 3) * scale
         yield exterior(x.copy(), movable)
