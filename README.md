@@ -13,6 +13,8 @@ Give `rigfit` turnaround concept images, a bare 3D base mesh, and separate unpla
 
 </div>
 
+https://github.com/user-attachments/assets/eefd81e3-84b7-4841-ba00-e34dd623e0f0
+
 ---
 
 ## What It Does
