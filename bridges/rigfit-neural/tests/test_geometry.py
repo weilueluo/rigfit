@@ -719,6 +719,173 @@ def test_typed_kinematic_specs_enforce_sim3_and_disable_seating_for_floating_can
     assert float((s_cloak.max() / s_cloak.min()).item()) < 1.25
 
 
+def test_scene_normalization_and_scale_invariant_camera_and_bvh() -> None:
+    """Bucket B1: SceneNormalization, OrthoCamera.effective_z_half, and WarpMeshBVH work at 0.01x and 50x scales."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    import torch
+    import trimesh
+    from rigfit_neural.common import (
+        CANONICAL_BASE_DIAG,
+        OrthoCamera,
+        build_cardinal_axes,
+        compute_scene_normalization,
+    )
+    from rigfit_neural.warp_bvh import WarpMeshBVH
+
+    from rigfit.core.types import Mesh
+
+    tm_unit = trimesh.creation.box(extents=[1.0, 1.0, 1.0])
+    v0 = np.asarray(tm_unit.vertices, dtype=np.float64)
+    f0 = np.asarray(tm_unit.faces, dtype=np.int32)
+    axes = build_cardinal_axes(np.array([0.0, 0.0, 1.0]), np.array([0.0, -1.0, 0.0]))
+    r, u, d = axes["front"]
+
+    for scale_factor, offset in [(0.01, np.array([0.5, -0.3, 0.2])), (50.0, np.array([123.0, -45.0, 67.0]))]:
+        m_world = Mesh(name="box", vertices=v0 * scale_factor + offset[None, :], faces=f0.copy())
+        norm = compute_scene_normalization(m_world)
+        m_norm = norm.normalize_mesh(m_world, recenter_scene=True)
+        diag_norm = float(np.linalg.norm(m_norm.vertices.max(0) - m_norm.vertices.min(0)))
+        assert abs(diag_norm - CANONICAL_BASE_DIAG) < 1e-6
+        assert np.allclose(0.5 * (m_norm.vertices.min(0) + m_norm.vertices.max(0)), 0.0, atol=1e-6)
+        m_back = norm.denormalize_mesh(m_norm)
+        assert np.allclose(m_back.vertices, m_world.vertices, atol=1e-4 * max(scale_factor, 1.0))
+
+        # Camera effective_z_half must keep giant 50x meshes strictly within z_clip in (-1, 1)
+        world_diag = float(np.linalg.norm(m_world.vertices.max(0) - m_world.vertices.min(0)))
+        cam = OrthoCamera(
+            "front",
+            r,
+            u,
+            d,
+            offset,
+            px_per_m=200.0 / max(scale_factor, 1e-6),
+            img_size=512,
+            z_half=max(2.5 * world_diag, 1e-3),
+        )
+        clip = cam.world_to_clip(torch.tensor(m_world.vertices, dtype=torch.float32)).numpy()
+        assert float(np.abs(clip[:, 2]).max()) < 0.5
+
+        # WarpMeshBVH default max_dist scales dynamically with mesh diagonal (no 5m clamp at 50x!)
+        bvh = WarpMeshBVH(m_world.vertices.astype(np.float32), f0, device="cpu")
+        far_pt = offset + np.array([0.0, 0.0, 1.2 * scale_factor], dtype=np.float64)  # 0.7 * scale_factor above top face
+        sd, _, _ = bvh.query_sdf(torch.tensor(far_pt[None, :], dtype=torch.float32))
+        assert abs(float(sd.item()) - 0.7 * scale_factor) < 0.02 * scale_factor
+
+
+def test_welded_open_edge_fraction_invariant_to_uv_seams_and_scale() -> None:
+    """Bucket B1: Welded watertight check ignores UV-seam vertex splits at any scale and detects open shells."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    import trimesh
+    from rigfit_neural.common import _mesh_open_edge_fraction
+
+    sphere = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    # Break every triangle into completely unshared vertices (simulating aggressive UV seams)
+    v_split = np.asarray(sphere.vertices[sphere.faces].reshape(-1, 3), dtype=np.float64)
+    f_split = np.arange(len(v_split), dtype=np.int32).reshape(-1, 3)
+    for sf in (0.01, 1.0, 50.0):
+        assert _mesh_open_edge_fraction(v_split * sf, f_split) < 1e-6
+
+    # Open-ended tube (missing top & bottom caps) has genuine boundary edges
+    v_cyl = np.asarray(trimesh.creation.cylinder(radius=0.5, height=1.0, sections=24).vertices, dtype=np.float64)
+    f_cyl = np.asarray(trimesh.creation.cylinder(radius=0.5, height=1.0, sections=24).faces, dtype=np.int32)
+    z_f = v_cyl[f_cyl, 2]
+    side_faces = f_cyl[(z_f.max(axis=1) - z_f.min(axis=1)) > 1e-3]
+    assert _mesh_open_edge_fraction(v_cyl, side_faces) > 0.05
+
+
+def test_local_base_limb_axis_requires_lumen_enclosure_and_rejects_external_tubes() -> None:
+    """Bucket B2: Coaxial sleeves align with the enclosed limb; transverse external cannons & floating rings do not."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    import trimesh
+    from rigfit_neural.solve_pose import _local_base_limb_axis
+    from rigfit_neural.warp_bvh import WarpMeshBVH
+
+    limb = trimesh.creation.cylinder(radius=0.12, height=1.2, sections=32)
+    limb = limb.subdivide()
+    bv = np.asarray(limb.vertices, dtype=np.float32)
+    bf = np.asarray(limb.faces, dtype=np.int32)
+    bn = np.asarray(limb.vertex_normals, dtype=np.float32)
+    bvh = WarpMeshBVH(bv, bf, device="cpu")
+
+    # Case 1: Coaxial sleeve wrapped around the limb at origin -> detects Z axis [0, 0, 1]
+    u_sleeve = _local_base_limb_axis(
+        bv, np.array([0.0, 0.0, 0.0], dtype=np.float32), radius=0.25, base_norms_np=bn,
+        base_bvh=bvh, lumen_rad=0.14, base_is_watertight=True,
+    )
+    assert u_sleeve is not None
+    assert abs(float(u_sleeve[2])) > 0.95
+
+    # Case 2: External transverse cannon mounted beside the limb at x=0.22 (lumen_rad=0.05 strictly in air) -> None!
+    u_cannon = _local_base_limb_axis(
+        bv, np.array([0.22, 0.0, 0.0], dtype=np.float32), radius=0.30, base_norms_np=bn,
+        base_bvh=bvh, lumen_rad=0.05, base_is_watertight=True,
+    )
+    assert u_cannon is None
+
+    # Case 3: Floating ring far from limb (x=2.0) -> None (no blind nearest-vertex fallback!)
+    u_float = _local_base_limb_axis(
+        bv, np.array([2.0, 0.0, 0.0], dtype=np.float32), radius=0.25, base_norms_np=bn,
+        base_bvh=bvh, lumen_rad=0.10, base_is_watertight=True,
+    )
+    assert u_float is None
+
+
+def test_convex_hull_fill_open_shell_and_multiview_floating_gap_robustness() -> None:
+    """Bucket B3: Winding-number convex-hull fill works on open meshes; floating gap requires >= 2 views."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    import trimesh
+    from rigfit_neural.grounding import compute_convex_hull_fill, robust_multiview_floating_gap
+    from rigfit_neural.warp_bvh import WarpMeshBVH
+
+    # Solid watertight sphere -> fill ~ 1.0
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=0.5)
+    sv = np.asarray(sphere.vertices, dtype=np.float32)
+    sf = np.asarray(sphere.faces, dtype=np.int32)
+    fill_solid = compute_convex_hull_fill(sv, WarpMeshBVH(sv, sf, device="cpu"), n_samples=512, seed=42)
+    assert fill_solid > 0.80
+
+    # Double-walled hollow spherical shell (outer r=0.5 + inverted inner r=0.46) -> low fill ~0.22
+    sv_dw = np.vstack([sv, sv * 0.92])
+    sf_dw = np.vstack([sf, sf[:, [0, 2, 1]] + len(sv)])
+    fill_hollow = compute_convex_hull_fill(sv_dw, WarpMeshBVH(sv_dw, sf_dw, device="cpu"), n_samples=512, seed=42)
+    assert 0.05 < fill_hollow < 0.35
+
+    # Open single-walled hemispherical bowl (is_watertight=False) -> zero solid volume (0.0)
+    bowl_faces = sf[sv[sf, 2].mean(axis=1) > 0.05]
+    fill_open = compute_convex_hull_fill(
+        sv, WarpMeshBVH(sv, bowl_faces, device="cpu"), n_samples=512, seed=42, is_watertight=False
+    )
+    assert fill_open == 0.0
+
+    # Single noisy/eroded mask view gap does NOT falsely trigger detached_floating
+    assert robust_multiview_floating_gap([0.0, 0.0, 14.0, 0.0]) == 0.0
+    # Genuine multi-view detached halo (>= 2 views with air gap) preserves the 2nd-largest gap
+    assert robust_multiview_floating_gap([14.0, 11.0, 9.0, 12.0]) == 12.0
+    # Single-view observation preserves that single gap
+    assert robust_multiview_floating_gap([8.5]) == 8.5
+    assert robust_multiview_floating_gap([]) == 0.0
+
+
 def test_augmented_lagrangian_duals_escalate_only_violated_constraints() -> None:
     """Phase 4 AL duals increase multipliers only for active violations and stay stationary when feasible."""
     import sys
@@ -865,6 +1032,157 @@ def test_rigid_sim3_micro_fit_clears_enclosing_mirror_sleeves_with_zero_distorti
     assert abs(float(c_l[0] + c_r[0])) < 1e-5
     assert abs(float(c_l[1] - c_r[1])) < 1e-5
     assert abs(float(c_l[2] - c_r[2])) < 1e-5
+
+
+def test_eval_rigid_2d_iou_squeezes_4d_alpha_without_broadcasting() -> None:
+    """Bucket A #1: _eval_rigid_2d_iou squeezes [V, H, W, 1] renderer alpha instead of broadcasting to 3D."""
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    import torch
+    from rigfit_neural.deform import _eval_rigid_2d_iou
+
+    from rigfit.core.types import Mesh
+
+    class _FakeRen:
+        def render_views_vcol(self, cat_v, cat_f, vc, vn_z, cams, resolution=256, **_kw):
+            alp = torch.zeros((len(cams), resolution, resolution, 1), dtype=torch.float32)
+            alp[:, 64:192, 64:192, 0] = 1.0  # exact 128x128 center square -> 16384 px
+            return None, alp, None
+
+    tri = Mesh(
+        name="m",
+        vertices=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32),
+        faces=np.array([[0, 1, 2]], dtype=np.int32),
+    )
+    cal = {"front": SimpleNamespace(cam=object())}
+    # Target covers [64:192, 128:256] (50% overlap with [64:192, 64:192] -> exact IoU = 1/3!)
+    target = np.zeros((256, 256), dtype=bool)
+    target[64:192, 128:256] = True
+    iou = _eval_rigid_2d_iou([tri], cal, {"front": target}, _FakeRen(), device="cpu")
+    assert iou is not None
+    assert abs(iou - (1.0 / 3.0)) < 1e-5
+
+
+def test_vol_cage_dihedral_edge_adjacency_distinguishes_flat_vs_creased() -> None:
+    """Bucket A #2: _compute_vertex_crease_ratio pairs true face neighbors (np.tile, not np.repeat)."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    from rigfit_neural.vol_cage import _compute_vertex_crease_ratio
+
+    # Flat subdivided 3x3 grid -> EVERY shared edge has 0-deg dihedral -> crease ratio == 0.0 everywhere!
+    xs, ys = np.meshgrid(np.linspace(0, 1, 4), np.linspace(0, 1, 4))
+    verts_flat = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(16)]).astype(np.float32)
+    faces_flat = []
+    for r in range(3):
+        for c in range(3):
+            i0 = r * 4 + c
+            faces_flat.append([i0, i0 + 1, i0 + 5])
+            faces_flat.append([i0, i0 + 5, i0 + 4])
+    cr_flat = _compute_vertex_crease_ratio(verts_flat, np.array(faces_flat, dtype=np.int32))
+    assert float(cr_flat.max()) == 0.0
+
+    # Sharp 90-deg cube -> every vertex sits on 3 ninety-degree crease edges and 1-3 flat face diagonals -> crease > 0.4!
+    import trimesh
+
+    cube = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
+    cr_cube = _compute_vertex_crease_ratio(
+        np.asarray(cube.vertices, dtype=np.float32), np.asarray(cube.faces, dtype=np.int32)
+    )
+    assert float(cr_cube.min()) >= 0.49
+    # Verify specifically that non-creased face-diagonal edges are NOT counted as sharp (so ratio < 1.0)
+    assert float(cr_cube.max()) < 0.90
+
+
+def test_transform_mesh_aniso_tangent_uses_forward_jacobian_and_stays_orthogonal() -> None:
+    """Bucket A #5b: anisotropic scale transforms NORMAL by inverse-transpose and TANGENT by forward Jacobian."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    from rigfit_neural.common import transform_mesh_aniso
+
+    from rigfit.core.types import Mesh
+
+    # Tilted plane normal n = (1, 1, 0)/sqrt(2), tangent t = (1, -1, 0)/sqrt(2) (strictly orthogonal: n.t == 0)
+    s2 = 1.0 / np.sqrt(2.0)
+    v = np.array([[0, 0, 0], [1, -1, 0], [0, 0, 1]], dtype=np.float64)
+    f = np.array([[0, 1, 2]], dtype=np.int32)
+    n0 = np.tile([s2, s2, 0.0], (3, 1)).astype(np.float64)
+    t0 = np.tile([s2, -s2, 0.0, 1.0], (3, 1)).astype(np.float64)
+    m = Mesh(name="tilt", vertices=v, faces=f, attributes={"NORMAL": n0, "TANGENT": t0})
+
+    scale = np.array([3.0, 0.5, 1.0], dtype=np.float64)
+    rot = np.eye(3, dtype=np.float64)
+    m2 = transform_mesh_aniso(m, rot, scale, np.zeros(3), np.zeros(3))
+
+    n_out = m2.attributes["NORMAL"][0]
+    t_out = m2.attributes["TANGENT"][0, :3]
+    # Forward Jacobian on edge (1, -1, 0) -> (3.0, -0.5, 0) (dominant +X component!)
+    expected_t = np.array([3.0, -0.5, 0.0]) / np.hypot(3.0, 0.5)
+    expected_n = np.array([1.0 / 3.0, 2.0, 0.0]) / np.hypot(1.0 / 3.0, 2.0)
+    assert np.allclose(n_out, expected_n, atol=1e-5)
+    assert np.allclose(t_out, expected_t, atol=1e-5)
+    assert abs(float(np.dot(n_out, t_out))) < 1e-6
+
+
+def test_sam_candidate_scoring_separates_raw_and_rectified_base_same_frames() -> None:
+    """Bucket A #4: _score_sam_candidate scores box/FG in raw frame and base_same in rectified frame."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    from rigfit_neural.grounding import _score_sam_candidate
+
+    H, W = 64, 64
+    raw_fg = np.ones((H, W), dtype=bool)
+    raw_mask = np.zeros((H, W), dtype=bool)
+    raw_mask[10:26, 10:26] = True
+    # Suppose rectified frame shifts object +20 px right -> rectified mask sits at [10:26, 30:46]
+    rect_mask = np.zeros((H, W), dtype=bool)
+    rect_mask[10:26, 30:46] = True
+    # Bare-base-unchanged pixels happen to occupy [10:26, 10:26] in rectified coords (where raw_mask was!)
+    base_same_rect = np.zeros((H, W), dtype=bool)
+    base_same_rect[10:26, 10:26] = True
+
+    sc_wrong = _score_sam_candidate(raw_mask, (10, 10, 25, 25), [], [], raw_fg, 0.9, base_same=base_same_rect)
+    sc_right = _score_sam_candidate(
+        raw_mask, (10, 10, 25, 25), [], [], raw_fg, 0.9, base_same=base_same_rect, m_base_frame=rect_mask
+    )
+    # In rectified space rect_mask has 0 overlap with base_same_rect -> score must exceed wrong-frame by 0.75!
+    assert (sc_right - sc_wrong) > 0.70
+
+
+def test_explicit_mirror_metadata_does_not_misclassify_literal_suffix_part() -> None:
+    """Bucket A #5a: explicit mirror_source metadata handles mirrors without breaking parts named *_mirror."""
+    import sys
+    from pathlib import Path
+
+    bridge_root = str(Path(__file__).resolve().parents[1])
+    if bridge_root not in sys.path:
+        sys.path.insert(0, bridge_root)
+    from rigfit_neural.deform import _expand_layer_edges_for_mirrors
+
+    # A car genuinely has a single part named 'side_mirror' and another mirrored pair 'boot'/'boot_mirror'
+    pnames = ["coat", "side_mirror", "boot", "boot_mirror"]
+    over = _expand_layer_edges_for_mirrors(pnames, [("coat", "boot")], mirror_source={"boot_mirror": "boot"})
+    assert over["coat"] == {"boot", "boot_mirror"}
+    # With explicit empty mirror_source, a part literally named 'wing_mirror' is NOT treated as a mirror of 'wing'
+    over2 = _expand_layer_edges_for_mirrors(["coat", "wing", "wing_mirror"], [("coat", "wing")], mirror_source={})
+    assert over2["coat"] == {"wing"}
+
 
 
 

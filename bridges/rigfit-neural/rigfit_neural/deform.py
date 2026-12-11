@@ -97,6 +97,7 @@ def _smooth_push_welded(
     smooth_radius_m: float | None = None,
     rest_verts: np.ndarray | None = None,
     max_total_disp_m: float | None = None,
+    ref_scale: float | None = None,
 ) -> Mesh:
     """Apply C2-smooth wide-radius Dirichlet Screened-Poisson displacement welded across UV seams.
     1) Pre-smooths push directions so discontinuous torso/armpit normals blend into one coherent drape vector.
@@ -106,10 +107,15 @@ def _smooth_push_welded(
     """
     if not active_mask.any():
         return mesh
+    mesh_ext = (
+        max(float(np.linalg.norm(mesh.vertices.max(0) - mesh.vertices.min(0))), 1e-6)
+        if len(mesh.vertices) > 0
+        else 1.0
+    )
     ckey = (mesh.name, len(mesh.vertices), len(mesh.faces))
     cached = _WELD_TOPO_CACHE.get(ckey)
     if cached is None:
-        w = weld(mesh.vertices, mesh.faces, tolerance=1e-5)
+        w = weld(mesh.vertices, mesh.faces, tolerance=max(1e-5 * mesh_ext, 1e-9))
         weld_inv = w.inverse
         w_faces = w.faces
         n_w = len(w.vertices)
@@ -140,10 +146,11 @@ def _smooth_push_welded(
     dir_sm_n = np.linalg.norm(dir_sm, axis=1, keepdims=True)
     p_dir = np.where(dir_sm_n > 1e-8, dir_sm / np.maximum(dir_sm_n, 1e-12), p_dir_raw)
 
-    # 2) Wide-radius Dirichlet Screened-Poisson relaxation (~14-18 rings -> 3-4cm silky harmonic shoulder drape!)
+    # 2) Wide-radius Dirichlet Screened-Poisson relaxation (~14-18 rings -> scale-relative harmonic drape!)
     n_iter = int(np.clip(smooth_rounds, 10, 22))
     if smooth_radius_m is not None:
-        n_iter = int(np.clip(round(16.0 * (smooth_radius_m / 0.036)), 10, 22))
+        rs = float(ref_scale) if (ref_scale is not None and float(ref_scale) > 0.0) else 2.0
+        n_iter = int(np.clip(round(16.0 * (smooth_radius_m / max(0.018 * rs, 1e-6))), 10, 22))
     disp = p_len * p_dir
     for _ in range(n_iter):
         sm = L_avg @ disp
@@ -172,12 +179,14 @@ def _smooth_push_welded(
 def _expand_layer_edges_for_mirrors(
     part_names: list[str],
     layer_edges: list[tuple[str, str]],
+    mirror_source: dict[str, str] | None = None,
 ) -> dict[str, set[str]]:
-    """Expand Stage 2 (outer, inner) edges to also include `_mirror` twins cleanly."""
+    """Expand Stage 2 (outer, inner) edges to also include explicit mirror twins cleanly."""
+    ms = mirror_source or {}
     over: dict[str, set[str]] = {n: set() for n in part_names}
     for outer, inner in layer_edges:
-        o_list = [n for n in part_names if n == outer or n == f"{outer}_mirror"]
-        i_list = [n for n in part_names if n == inner or n == f"{inner}_mirror"]
+        o_list = [n for n in part_names if n == outer or ms.get(n) == outer]
+        i_list = [n for n in part_names if n == inner or ms.get(n) == inner]
         for o in o_list:
             for i in i_list:
                 if o != i:
@@ -309,12 +318,17 @@ def _eval_rigid_2d_iou(
     _, alp, _ = ren.render_views_vcol(
         cat_v, cat_f, vc, vn_z, cams, resolution=256, shade=False, antialias=False, bg_color=0.0
     )
-    alp_np = alp.detach().cpu().numpy() > 0.5
+    alp_np = alp.detach().cpu().numpy()
+    if alp_np.ndim == 4:
+        alp_np = alp_np[..., 0]
+    alp_np = alp_np > 0.5
     inter_tot = 0.0
     union_tot = 0.0
     for vi, vn in enumerate(vnames):
         tm = cv2.resize(target_masks[vn].astype(np.float32), (256, 256), interpolation=cv2.INTER_NEAREST) > 0.5
         pm = alp_np[vi]
+        if pm.shape != tm.shape:
+            raise ValueError(f"_eval_rigid_2d_iou shape mismatch: pred {pm.shape} vs target {tm.shape}")
         inter_tot += float((pm & tm).sum())
         union_tot += float((pm | tm).sum())
     return inter_tot / max(union_tot, 1.0)
@@ -513,13 +527,29 @@ def deform_contact_stage5(
     run_ipctk_polish: bool = True,
     save_proof: str | Path | None = None,
     device: str = "cuda",
+    poses: dict | None = None,
+    mirror_of: dict[str, str] | None = None,
 ) -> DeformResult:
     """Run V5 Stage 5 rest-volume-preserving elastic contact adaptation + exact C++ ipctk polish."""
     t_all = time.perf_counter()
     timing: dict[str, float] = {}
     pnames = [n for n, _ in posed_parts]
+    pnames_set = set(pnames)
     meshes_in = [replace(m, name=n) for n, m in posed_parts]
-    over_edges = _expand_layer_edges_for_mirrors(pnames, grounding.layer_edges)
+    if mirror_of is not None:
+        mirror_source: dict[str, str] = {m: s for m, s in mirror_of.items() if m in pnames_set and s in pnames_set}
+    elif poses is not None:
+        mirror_source = {
+            f"{pn}_mirror": pn
+            for pn, p in poses.items()
+            if getattr(p, "mirror_pair", False) and f"{pn}_mirror" in pnames_set and pn in pnames_set
+        }
+    else:
+        mirror_source = {
+            n: n[:-7] for n in pnames if n.endswith("_mirror") and n[:-7] in pnames_set
+        }
+    twin_of: dict[str, str] = {src: mir for mir, src in mirror_source.items()}
+    over_edges = _expand_layer_edges_for_mirrors(pnames, grounding.layer_edges, mirror_source=mirror_source)
     topo_names = _topological_order(pnames, over_edges)
     vnames = [vn for vn in CARDINAL_VIEWS if vn in cal_views]
 
@@ -563,7 +593,15 @@ def deform_contact_stage5(
             interlock_rev_map.setdefault((o_n, i_n), set()).add(vname_to_vi[vn])
 
     def _base_part_key(nm: str) -> str:
-        return nm[:-7] if nm.endswith("_mirror") else nm
+        return mirror_source.get(nm, nm)
+
+    def _allows_radial_layer_order(name_a: str, name_b: str) -> bool:
+        """Apply base-radial layer ordering ONLY between concentric surface/wrapping parts."""
+        sa, sb = part_specs[name_a], part_specs[name_b]
+        return (
+            sa.attachment_mode in ("enclosing_wrap", "surface_contact")
+            and sb.attachment_mode in ("enclosing_wrap", "surface_contact")
+        )
 
     def _inner_visible_in_front(pts_t: torch.Tensor, nb_t: torch.Tensor, in_name: str, out_name: str = "") -> torch.Tensor:
         """True ONLY where BOTH (a) genuine Stage 2 enclosed-hole reversal exists on view rvi,
@@ -607,8 +645,9 @@ def deform_contact_stage5(
         pg = grounding.parts.get(bkey)
         kc = getattr(pg, "kinematic_class", "rigid") if pg is not None else "rigid"
         att = getattr(pg, "attachment_mode", "surface_contact") if pg is not None else "surface_contact"
-        is_mir = m.name.endswith("_mirror") or (f"{m.name}_mirror" in pnames)
-        spec_i = build_part_kinematic_spec(kc, att, rig_geom=0.0, mirror_pair=is_mir)
+        is_mir = (m.name in mirror_source) or (m.name in twin_of)
+        pose_spec = getattr(poses.get(bkey), "kinematic_spec", None) if poses is not None else None
+        spec_i = pose_spec if pose_spec is not None else build_part_kinematic_spec(kc, att, rig_geom=0.0, mirror_pair=is_mir)
         part_specs[m.name] = spec_i
 
         if not spec_i.allow_cage_deform:
@@ -617,9 +656,9 @@ def deform_contact_stage5(
             max_cum_disp_by_name[m.name] = 0.0
             part_needs_cage.append(False)
             # Mirror twins are fitted jointly & symmetrically with their primary part
-            if m.name.endswith("_mirror") and bkey in hi_by_name:
+            if m.name in mirror_source and bkey in hi_by_name:
                 continue
-            mir_name = f"{m.name}_mirror" if f"{m.name}_mirror" in hi_by_name else None
+            mir_name = twin_of.get(m.name) if twin_of.get(m.name) in hi_by_name else None
             base_xing_i = cross_before.get(f"base<->{m.name}", 0) + (
                 cross_before.get(f"base<->{mir_name}", 0) if mir_name is not None else 0
             )
@@ -814,10 +853,9 @@ def deform_contact_stage5(
         M_refl_dir = torch.eye(3, device=device, dtype=torch.float32) - 2.0 * torch.outer(side_u_t, side_u_t)
 
         cage_sym_pairs: list[tuple[torch.Tensor, torch.Tensor] | None] = []
-        pnames_set = set(pnames)
         for k, (idx, c) in enumerate(cages):
             nm = cage_names[k]
-            if nm.endswith("_mirror") or (f"{nm}_mirror" in pnames_set):
+            if nm in mirror_source or nm in twin_of:
                 cage_sym_pairs.append(None)
                 continue
             vp0_np = c.proxy_verts_rest.detach().cpu().numpy().astype(np.float64)
@@ -900,7 +938,7 @@ def deform_contact_stage5(
             cam_ray_mats: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             for vi, vn in enumerate(vnames):
                 cam = cams_list[vi]
-                base_z_nchw[vn] = (b_depth_all[vi, :, :, 0] * 4.0).view(1, 1, S, S)
+                base_z_nchw[vn] = (b_depth_all[vi, :, :, 0] * float(cam.effective_z_half)).view(1, 1, S, S)
                 base_a_nchw[vn] = b_alpha_all[vi, :, :, 0].view(1, 1, S, S)
                 d_t = torch.tensor(cam.ray, device=device, dtype=torch.float32)
                 c_t = torch.tensor(cam.center_3d, device=device, dtype=torch.float32)
@@ -1045,7 +1083,7 @@ def deform_contact_stage5(
                 p_ji = F.relu(req_ji - sd_ji) / b_scale
                 loss = loss + w_col * 900.0 * ((p_ij * p_ij).mean() + (p_ji * p_ji).mean())
 
-                if mode in ("i_over_j", "j_over_i"):
+                if mode in ("i_over_j", "j_over_i") and _allows_radial_layer_order(cage_names[i], cage_names[j]):
                     out_k, in_k = (i, j) if mode == "i_over_j" else (j, i)
                     vp_out = vps[out_k]
                     vp_in = vps[in_k]
@@ -1109,7 +1147,7 @@ def deform_contact_stage5(
                 p_kr = F.relu(req_kr - sd_kr) / b_scale
                 loss = loss + w_col * 900.0 * (p_kr * p_kr).mean()
 
-                if rmode == "draped_over_rigid":
+                if rmode == "draped_over_rigid" and _allows_radial_layer_order(cage_names[k_dr], rn):
                     with torch.no_grad():
                         dist_r, cp_r, _ = r_bvh.query_unsigned(vp_dr, max_dist=near_lat * 1.4)
                         near_m = (dist_r < near_lat) & (~hid_dr)
@@ -1131,7 +1169,7 @@ def deform_contact_stage5(
                     if idx_rev.numel() > 0:
                         short_rev = F.relu((sd_b_dr[idx_rev] + gap_layer) - sd_b_cp_rev) / b_scale
                         loss = loss + w_col * 1100.0 * (short_rev * short_rev).mean()
-                elif rmode == "rigid_over_draped":
+                elif rmode == "rigid_over_draped" and _allows_radial_layer_order(cage_names[k_dr], rn):
                     with torch.no_grad():
                         dist_r, cp_r, _ = r_bvh.query_unsigned(vp_dr, max_dist=near_lat * 1.4)
                         near_in = (dist_r < near_lat) & (sd_b_dr.detach() > gap_base + 0.002 * b_scale)
@@ -1210,7 +1248,7 @@ def deform_contact_stage5(
             m_cur = _smooth_push_welded(
                 m_cur, need[:, None] * nrm.cpu().numpy(), hit,
                 max_step_m=0.014 * b_scale, smooth_radius_m=0.022 * b_scale,
-                rest_verts=r_v, max_total_disp_m=m_cap,
+                rest_verts=r_v, max_total_disp_m=m_cap, ref_scale=b_scale,
             )
         return m_cur
 
@@ -1235,11 +1273,12 @@ def deform_contact_stage5(
                 continue
 
             # Step 1: Bidirectional inner tuck on `bname` under `pname` (skipping zones where `bname` is visibly in front,
-            #         and skipping rigid thick shells so chamfered armor never dents!)
+            #         non-concentric pairs, and rigid thick shells so chamfered armor never dents!)
+            radial_ok = _allows_radial_layer_order(pname, bname)
             m_bvh_tmp = WarpMeshBVH(m.vertices.astype(np.float32), m.faces.astype(np.int32), device=device)
             mb_under = hi_by_name[bname]
             hid_under = hi_hidden_inner.get(bname)
-            if part_rigidity.get(bname, 0.0) < 0.65:
+            if radial_ok and part_rigidity.get(bname, 0.0) < 0.65:
                 for _ in range(3):
                     vt_u = torch.tensor(np.ascontiguousarray(mb_under.vertices, dtype=np.float32), device=device)
                     dist_o, cp_o, _ = m_bvh_tmp.query_unsigned(vt_u, max_dist=0.045 * b_scale)
@@ -1270,6 +1309,7 @@ def deform_contact_stage5(
                     mb_under = _smooth_push_welded(
                         mb_under, push_u, mask_u, max_step_m=0.012 * b_scale, smooth_radius_m=0.020 * b_scale,
                         rest_verts=rest_verts_by_name[bname], max_total_disp_m=max_cum_disp_by_name[bname],
+                        ref_scale=b_scale,
                     )
                     mb_under = _clear_base_welded(mb_under, hid_mask=hid_under, rounds=1)
                 hi_by_name[bname] = mb_under
@@ -1292,7 +1332,7 @@ def deform_contact_stage5(
                 push = np.zeros_like(m.vertices)
                 hit = np.zeros(len(m.vertices), dtype=bool)
 
-                if bool(near_m.any().item()):
+                if radial_ok and bool(near_m.any().item()):
                     idx_nm = torch.nonzero(near_m, as_tuple=False).squeeze(-1)
                     in_vis_m = _inner_visible_in_front(vt[idx_nm], nrm_base_m[idx_nm], bname, pname)
                     sd_base_cp, _, _ = base_bvh.query_sdf(cp_b[idx_nm])
@@ -1340,6 +1380,7 @@ def deform_contact_stage5(
                 m = _smooth_push_welded(
                     m, push, hit, max_step_m=0.014 * b_scale, smooth_radius_m=0.020 * b_scale,
                     rest_verts=rest_verts_by_name[pname], max_total_disp_m=max_cum_disp_by_name[pname],
+                    ref_scale=b_scale,
                 )
 
         # Clear sibling parts gently (skip local denting on rigid thick shells!)
@@ -1358,6 +1399,7 @@ def deform_contact_stage5(
                         m, need[:, None] * nrm_s.cpu().numpy(), hit,
                         max_step_m=0.010 * b_scale, smooth_radius_m=0.016 * b_scale,
                         rest_verts=rest_verts_by_name[pname], max_total_disp_m=max_cum_disp_by_name[pname],
+                        ref_scale=b_scale,
                     )
 
         m = _clear_base_welded(m, hid_mask=hid_m, rounds=2)
@@ -1396,6 +1438,7 @@ def deform_contact_stage5(
                         m = _smooth_push_welded(
                             m, push, mask, max_step_m=0.010 * b_scale, smooth_radius_m=0.018 * b_scale,
                             rest_verts=rest_verts_by_name[pname], max_total_disp_m=max_cum_disp_by_name[pname],
+                            ref_scale=b_scale,
                         )
                         hi_by_name[pname] = m
                         hi_bvhs[pname] = WarpMeshBVH(m.vertices.astype(np.float32), m.faces.astype(np.int32), device=device)
@@ -1439,6 +1482,7 @@ def deform_contact_stage5(
                             ma = _smooth_push_welded(
                                 ma, push_a, mask_a, max_step_m=0.010 * b_scale, smooth_radius_m=0.016 * b_scale,
                                 rest_verts=rest_verts_by_name[na], max_total_disp_m=max_cum_disp_by_name[na],
+                                ref_scale=b_scale,
                             )
                             ma = _clear_base_welded(ma, hid_mask=hid_a, rounds=1)
                             hi_by_name[na] = ma
@@ -1475,6 +1519,7 @@ def deform_contact_stage5(
                             mb = _smooth_push_welded(
                                 mb, push, mask, max_step_m=0.010 * b_scale, smooth_radius_m=0.016 * b_scale,
                                 rest_verts=rest_verts_by_name[nb], max_total_disp_m=max_cum_disp_by_name[nb],
+                                ref_scale=b_scale,
                             )
                             mb = _clear_base_welded(mb, hid_mask=hid_b, rounds=1)
                         hi_by_name[nb] = mb
@@ -1543,7 +1588,7 @@ def deform_contact_stage5(
     )
 
     if save_proof is not None:
-        _save_stage5_proof(base_mesh, final_meshes, cal_views, ren, Path(save_proof))
+        _save_stage5_proof(base_mesh, final_meshes, cal_views, ren, Path(save_proof), mirror_source=mirror_source)
 
     return DeformResult(
         meshes=final_meshes,
@@ -1589,6 +1634,7 @@ def _save_stage5_proof(
     ren: NvDiffRenderer,
     out_path: Path,
     device: str = "cuda",
+    mirror_source: dict[str, str] | None = None,
 ) -> None:
     """Save 3-row visual proof: Row 1 Concept, Row 2 V5 Stage 5 Final Textured, Row 3 V5 Stage 5 By-Part."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1607,9 +1653,10 @@ def _save_stage5_proof(
     off = base_gpu.verts_full.shape[0]
 
     # Match color index by base part name so mirror twins share the same part color!
+    ms = mirror_source or {}
     base_names: list[str] = []
     for m, gm in zip(part_meshes, part_gpus):
-        bn = m.name[:-7] if m.name.endswith("_mirror") else m.name
+        bn = ms.get(m.name, m.name)
         if bn not in base_names:
             base_names.append(bn)
         col = _PART_COLORS[base_names.index(bn) % len(_PART_COLORS)]

@@ -280,6 +280,7 @@ def _score_sam_candidate(
     fg: np.ndarray,
     model_score: float,
     base_same: np.ndarray | None = None,
+    m_base_frame: np.ndarray | None = None,
 ) -> float:
     m = mask & fg
     area = int(m.sum())
@@ -323,7 +324,9 @@ def _score_sam_candidate(
     # Penalize leaking onto bare-base pixels whose RGB is virtually unchanged from bare base
     base_pen = 0.0
     if base_same is not None:
-        base_pen = float((m & base_same).sum()) / float(area)
+        m_chk = m_base_frame if m_base_frame is not None else m
+        area_chk = max(int(m_chk.sum()), 1)
+        base_pen = float((m_chk & base_same).sum()) / float(area_chk)
 
     # Penalize extreme speckle / dithering roughness (perimeter / area)
     trans = int((m[:, 1:] != m[:, :-1]).sum() + (m[1:, :] != m[:-1, :]).sum())
@@ -585,16 +588,21 @@ def _segment_tasks_local_sam2(
         with np.load(str(out_path)) as data:
             inst_masks: dict[tuple[str, str], list[tuple[int, str, np.ndarray]]] = {}
             for tid, (pname, vn, ii, side, box_px, pos_px, neg_px) in meta_by_tid.items():
-                fg = cal_views[vn].fg
-                h, w = fg.shape
+                cv_v = cal_views[vn]
+                raw_fg = cv_v.raw_fg if cv_v.raw_fg is not None else cv_v.fg
+                h, w = raw_fg.shape
                 xmin, ymin, xmax, ymax = box_px
                 ms = data[f"m_{tid}"]
                 scs = data[f"s_{tid}"]
                 bsame = base_same_by_view[vn]
                 cands: list[tuple[float, np.ndarray]] = []
                 for k in range(len(ms)):
-                    m_bool = (ms[k] > 0) & fg
-                    val = _score_sam_candidate(m_bool, box_px, pos_px, neg_px, fg, float(scs[k]), base_same=bsame)
+                    m_bool = (ms[k] > 0) & raw_fg
+                    m_rect = cv_v.warp_mask_to_base(m_bool)
+                    val = _score_sam_candidate(
+                        m_bool, box_px, pos_px, neg_px, raw_fg, float(scs[k]),
+                        base_same=bsame, m_base_frame=m_rect,
+                    )
                     cands.append((val, m_bool))
                 if cands:
                     cands.sort(key=lambda x: -x[0])
@@ -619,9 +627,9 @@ def _segment_tasks_local_sam2(
                     else:
                         mask = best_mask
                 else:
-                    fb = np.zeros_like(fg)
+                    fb = np.zeros_like(raw_fg)
                     fb[ymin:ymax, xmin:xmax] = True
-                    mask = fb & fg
+                    mask = fb & raw_fg
                 inst_masks.setdefault((pname, vn), []).append((ii, side, mask))
         return inst_masks
 
@@ -1054,17 +1062,27 @@ def ground_parts_multiview(
             if len(raw_insts) == 1 and pg.instance_count == 1:
                 b2d = raw_insts[0].get("box_2d")
                 if b2d and len(b2d) == 4:
-                    by0 = int(np.clip(round(b2d[0] * H / 1000.0), 0, H - 1))
-                    bx0 = int(np.clip(round(b2d[1] * W / 1000.0), 0, W - 1))
-                    by1 = int(np.clip(round(b2d[2] * H / 1000.0), by0 + 2, H))
-                    bx1 = int(np.clip(round(b2d[3] * W / 1000.0), bx0 + 2, W))
-                    bw = max(bx1 - bx0, 1)
+                    cv_v = cal_views[vn]
+                    raw_h, raw_w = cv_v.raw_fg.shape if cv_v.raw_fg is not None else (H, W)
+                    by0 = int(np.clip(round(b2d[0] * raw_h / 1000.0), 0, raw_h - 1))
+                    bx0 = int(np.clip(round(b2d[1] * raw_w / 1000.0), 0, raw_w - 1))
+                    by1 = int(np.clip(round(b2d[2] * raw_h / 1000.0), by0 + 2, raw_h))
+                    bx1 = int(np.clip(round(b2d[3] * raw_w / 1000.0), bx0 + 2, raw_w))
+                    raw_tight = np.zeros((raw_h, raw_w), dtype=bool)
+                    raw_tight[by0:by1, bx0:bx1] = True
+                    rect_tight = cv_v.warp_mask_to_base(raw_tight)
+                    xs_b = np.where(rect_tight)[1]
+                    bw = int(xs_b.max() - xs_b.min() + 1) if len(xs_b) > 0 else max(bx1 - bx0, 1)
                     xs_m = np.where(m)[1]
                     mw = int(xs_m.max() - xs_m.min() + 1)
                     if mw > int(1.45 * bw):
-                        pad = max(8, int(0.10 * max(bw, by1 - by0)))
-                        clip_m = np.zeros_like(m)
-                        clip_m[max(0, by0 - pad) : min(H, by1 + pad), max(0, bx0 - pad) : min(W, bx1 + pad)] = True
+                        pad = max(8, int(0.10 * max(bx1 - bx0, by1 - by0)))
+                        clip_raw = np.zeros((raw_h, raw_w), dtype=bool)
+                        clip_raw[
+                            max(0, by0 - pad) : min(raw_h, by1 + pad),
+                            max(0, bx0 - pad) : min(raw_w, bx1 + pad),
+                        ] = True
+                        clip_m = cv_v.warp_mask_to_base(clip_raw)
                         m_clip = m & clip_m
                         if int(m_clip.sum()) >= int(0.30 * m.sum()):
                             pg.masks_union[vn] = m_clip
@@ -1433,6 +1451,62 @@ def classify_part_kinematics(
     return k_cls, a_mode
 
 
+def compute_convex_hull_fill(
+    verts: np.ndarray,
+    bvh_local: Any,
+    n_samples: int = 512,
+    seed: int = 42,
+    is_watertight: bool = True,
+) -> float:
+    """Topology-safe convex-hull volumetric fill ratio via generalized winding-number SDF occupancy.
+
+    Unlike `trimesh.Trimesh.volume`, winding-number occupancy inside the exact Delaunay-tetrahedralized
+    convex hull stays positive and accurate on holed or non-manifold AI meshes while distinguishing
+    solid volumes (~0.65-1.0) from hollow double-walled shells (~0.02-0.25). Open zero-thickness sheets
+    (`is_watertight=False`) have zero enclosed solid volume and return 0.0 directly.
+    """
+    import torch
+    from scipy.spatial import ConvexHull, Delaunay
+
+    if not is_watertight:
+        return 0.0
+    v_p = np.asarray(verts, dtype=np.float64)
+    if len(v_p) < 4:
+        return 0.25
+    try:
+        hull = ConvexHull(v_p)
+        hull_verts = v_p[hull.vertices]
+        tri = Delaunay(hull_verts)
+        simplices = hull_verts[tri.simplices]  # (Ns, 4, 3)
+        v0 = simplices[:, 0]
+        vols = np.abs(np.linalg.det(simplices[:, 1:] - v0[:, None, :])) / 6.0
+        tot_vol = float(vols.sum())
+        if tot_vol < 1e-12:
+            return 0.25
+        rng = np.random.default_rng(seed)
+        pick = rng.choice(len(simplices), size=n_samples, p=vols / tot_vol)
+        exp_u = rng.exponential(scale=1.0, size=(n_samples, 4))
+        bary = exp_u / exp_u.sum(axis=1, keepdims=True)
+        pts = np.einsum("ni,nij->nj", bary, simplices[pick]).astype(np.float32)
+        sd, _, _ = bvh_local.query_sdf(torch.from_numpy(pts).to(bvh_local.device))
+        return float(np.clip((sd < 0.0).float().mean().item(), 0.0, 1.0))
+    except Exception:
+        return 0.25
+
+
+def robust_multiview_floating_gap(other_fg_dmins: list[float]) -> float:
+    """Require genuine air gap in >= 2 views when multiple views observe the part.
+
+    Eliminates false `detached_floating` triggers from a single noisy/eroded view mask while
+    preserving genuine multi-view floating objects (e.g. halos, drones, hovering orbs).
+    """
+    if not other_fg_dmins:
+        return 0.0
+    if len(other_fg_dmins) == 1:
+        return float(other_fg_dmins[0])
+    return float(sorted(other_fg_dmins, reverse=True)[1])
+
+
 def infer_part_kinematics_from_geometry(
     parts_gpu: dict[str, GpuMesh],
     res: GroundingResult,
@@ -1444,7 +1518,6 @@ def infer_part_kinematics_from_geometry(
     are absent), with zero filename or species priors.
     """
     import torch
-    import trimesh
 
     vnames = [vn for vn in CARDINAL_VIEWS if vn in cal_views]
     if not vnames:
@@ -1460,14 +1533,9 @@ def infer_part_kinematics_from_geometry(
         pg = res.parts[pname]
         gm = parts_gpu[pname]
         v_p = gm.verts_proxy.detach().cpu().numpy()
-        f_p = gm.faces_proxy.detach().cpu().numpy()
-        tm = trimesh.Trimesh(vertices=v_p, faces=f_p, process=False)
-        try:
-            ch_vol = float(abs(tm.convex_hull.volume))
-            m_vol = float(abs(tm.volume))
-            hull_fill = min(m_vol / max(ch_vol, 1e-9), 1.0)
-        except Exception:
-            hull_fill = 0.25
+        hull_fill = compute_convex_hull_fill(
+            v_p, gm.bvh_local, n_samples=512, seed=42, is_watertight=gm.is_watertight
+        )
 
         p_min, p_max = v_p.min(0), v_p.max(0)
         c_pts = p_min + (0.2 + 0.6 * rng.random((256, 3)).astype(np.float32)) * (p_max - p_min)
@@ -1502,7 +1570,7 @@ def infer_part_kinematics_from_geometry(
         max_d05 = float(max(d05s)) if d05s else 0.0
         ovl_base_frac = float(max(ovl_base_fracs)) if ovl_base_fracs else 0.0
         max_af = float(max(base_a_fracs)) if base_a_fracs else 0.0
-        min_other_d = float(max(other_fg_dmins)) if other_fg_dmins else 0.0
+        min_other_d = robust_multiview_floating_gap(other_fg_dmins)
 
         pinfo = raw_parts_meta.get(pg.part_id, {}) if isinstance(raw_parts_meta, dict) else {}
         vlm_k = str(pinfo.get("kinematic_class", "")).strip().lower()

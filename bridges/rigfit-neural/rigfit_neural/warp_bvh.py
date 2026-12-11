@@ -120,18 +120,31 @@ class WarpMeshBVH:
         self._wp_pts = wp.from_torch(self.verts_t, dtype=wp.vec3)
         self._wp_idx = wp.from_torch(self.faces_t, dtype=wp.int32)
         self.mesh = wp.Mesh(points=self._wp_pts, indices=self._wp_idx, support_winding_number=True)
+        self.diag = self._compute_diag()
+
+    def _compute_diag(self) -> float:
+        if self.verts_t.numel() == 0:
+            return 1.0
+        vmin = self.verts_t.min(dim=0).values
+        vmax = self.verts_t.max(dim=0).values
+        return max(float(torch.linalg.norm(vmax - vmin).item()), 1e-5)
+
+    def _resolve_max_dist(self, max_dist: float | None) -> float:
+        return float(max_dist) if max_dist is not None else max(2.5 * self.diag, 1e-3)
 
     def refit(self, new_verts: torch.Tensor) -> None:
         """Update vertex positions in-place on GPU and refit BVH."""
         self.verts_t.copy_(new_verts.detach().to(dtype=torch.float32))
         self.mesh.refit()
+        self.diag = self._compute_diag()
 
     def query_sdf(
-        self, pts: torch.Tensor, max_dist: float = 2.0
+        self, pts: torch.Tensor, max_dist: float | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact winding-number signed distance, closest point, and outward normal on GPU."""
         p_c = pts.detach().to(device=self.device, dtype=torch.float32).contiguous()
         n = p_c.shape[0]
+        md = self._resolve_max_dist(max_dist)
         sd = torch.empty(n, device=self.device, dtype=torch.float32)
         cp = torch.empty((n, 3), device=self.device, dtype=torch.float32)
         nrm = torch.empty((n, 3), device=self.device, dtype=torch.float32)
@@ -141,7 +154,7 @@ class WarpMeshBVH:
             inputs=[
                 self.mesh.id,
                 wp.from_torch(p_c, dtype=wp.vec3),
-                float(max_dist),
+                md,
                 wp.from_torch(sd, dtype=wp.float32),
                 wp.from_torch(cp, dtype=wp.vec3),
                 wp.from_torch(nrm, dtype=wp.vec3),
@@ -151,10 +164,11 @@ class WarpMeshBVH:
         return sd, cp, nrm
 
     def query_unsigned(
-        self, pts: torch.Tensor, max_dist: float = 2.0
+        self, pts: torch.Tensor, max_dist: float | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         p_c = pts.detach().to(device=self.device, dtype=torch.float32).contiguous()
         n = p_c.shape[0]
+        md = self._resolve_max_dist(max_dist)
         d = torch.empty(n, device=self.device, dtype=torch.float32)
         cp = torch.empty((n, 3), device=self.device, dtype=torch.float32)
         fn = torch.empty((n, 3), device=self.device, dtype=torch.float32)
@@ -164,7 +178,7 @@ class WarpMeshBVH:
             inputs=[
                 self.mesh.id,
                 wp.from_torch(p_c, dtype=wp.vec3),
-                float(max_dist),
+                md,
                 wp.from_torch(d, dtype=wp.float32),
                 wp.from_torch(cp, dtype=wp.vec3),
                 wp.from_torch(fn, dtype=wp.vec3),
@@ -174,11 +188,12 @@ class WarpMeshBVH:
         return d, cp, fn
 
     def raycast(
-        self, ro: torch.Tensor, rd: torch.Tensor, max_t: float = 10.0
+        self, ro: torch.Tensor, rd: torch.Tensor, max_t: float | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ro_c = ro.detach().to(device=self.device, dtype=torch.float32).contiguous()
         rd_c = rd.detach().to(device=self.device, dtype=torch.float32).contiguous()
         n = ro_c.shape[0]
+        mt = float(max_t) if max_t is not None else max(6.0 * self.diag, 1e-2)
         t = torch.empty(n, device=self.device, dtype=torch.float32)
         face = torch.empty(n, device=self.device, dtype=torch.int32)
         nrm = torch.empty((n, 3), device=self.device, dtype=torch.float32)
@@ -189,7 +204,7 @@ class WarpMeshBVH:
                 self.mesh.id,
                 wp.from_torch(ro_c, dtype=wp.vec3),
                 wp.from_torch(rd_c, dtype=wp.vec3),
-                float(max_t),
+                mt,
                 wp.from_torch(t, dtype=wp.float32),
                 wp.from_torch(face, dtype=wp.int32),
                 wp.from_torch(nrm, dtype=wp.vec3),
@@ -201,7 +216,7 @@ class WarpMeshBVH:
 
 class _WarpSDFFunc(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, pts: torch.Tensor, bvh: WarpMeshBVH, max_dist: float):
+    def forward(ctx, pts: torch.Tensor, bvh: WarpMeshBVH, max_dist: float | None):
         sd, _, nrm = bvh.query_sdf(pts, max_dist=max_dist)
         ctx.save_for_backward(nrm)
         return sd
@@ -212,6 +227,6 @@ class _WarpSDFFunc(torch.autograd.Function):
         return grad_sd.unsqueeze(-1) * nrm, None, None
 
 
-def warp_sdf(pts: torch.Tensor, bvh: WarpMeshBVH, max_dist: float = 2.0) -> torch.Tensor:
+def warp_sdf(pts: torch.Tensor, bvh: WarpMeshBVH, max_dist: float | None = None) -> torch.Tensor:
     """Differentiable GPU signed distance with exact outward normal gradient."""
     return _WarpSDFFunc.apply(pts, bvh, max_dist)

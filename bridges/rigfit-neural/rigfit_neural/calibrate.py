@@ -250,6 +250,8 @@ def calibrate_base_to_concepts(
     # 2. Render bare base from all 4 views in a tight square for DINOv2 MNN RANSAC
     b_verts_np = base_gpu.mesh.vertices.astype(np.float64)
     b_mid = 0.5 * (b_verts_np.min(0) + b_verts_np.max(0))
+    b_diag = max(float(np.linalg.norm(b_verts_np.max(0) - b_verts_np.min(0))), 1e-6)
+    z_half_cal = max(2.0 * b_diag, 1e-3)
     b_span = float(np.max(b_verts_np.max(0) - b_verts_np.min(0))) * 1.15
     b_ppm_init = float(img_size) / b_span
     up_u = unit(up)
@@ -257,7 +259,7 @@ def calibrate_base_to_concepts(
     b_up_min, b_up_max = float(b_up_vals.min()), float(b_up_vals.max())
     b_height_m = max(b_up_max - b_up_min, 1e-4)
 
-    init_cams = [OrthoCamera(vn, *axes[vn], b_mid, b_ppm_init, img_size) for vn in vnames]
+    init_cams = [OrthoCamera(vn, *axes[vn], b_mid, b_ppm_init, img_size, z_half=z_half_cal) for vn in vnames]
     b_img_t, b_alp_t, _ = ren.render_views_vcol(
         base_gpu.verts_full, base_gpu.faces_full, base_gpu.vcol_full, base_gpu.norms_full,
         init_cams, resolution=img_size, shade=True, antialias=True, bg_color=0.5,
@@ -462,7 +464,8 @@ def calibrate_base_to_concepts(
             [
                 _world_to_clip_differentiable(
                     vp, rights_t[i], ups_t[i], rays_t[i], b_mid_t,
-                    ppm_v[i], u_bmid_vec[i], v0_v[i], float(img_size)
+                    ppm_v[i], u_bmid_vec[i], v0_v[i], float(img_size),
+                    z_half=z_half_cal,
                 )
                 for i in range(B)
             ],
@@ -530,7 +533,7 @@ def calibrate_base_to_concepts(
         u0_i = float(u0_final[i])
         v0_i = float(v0_final[i])
         c3d = b_mid + ((half_px - u0_i) / ppm_i) * right + ((v0_i - half_px) / ppm_i) * up_v
-        cams_final.append(OrthoCamera(vn, right, up_v, ray, c3d, ppm_i, img_size))
+        cams_final.append(OrthoCamera(vn, right, up_v, ray, c3d, ppm_i, img_size, z_half=z_half_cal))
 
     b_col_t, b_alp_t, b_dep_t = ren.render_views_vcol(
         base_gpu.verts_full, base_gpu.faces_full, base_gpu.vcol_full, base_gpu.norms_full,

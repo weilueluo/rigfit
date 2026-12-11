@@ -14,6 +14,7 @@ from rigfit_neural.calibrate import calibrate_base_to_concepts
 from rigfit_neural.common import (
     NvDiffRenderer,
     build_gpu_mesh,
+    compute_scene_normalization,
     load_pair_scene,
     split_disjoint_bilateral_pair,
     unit,
@@ -26,6 +27,7 @@ from rigfit_neural.solve_pose import (
     _detect_tube_axis,
     _local_base_limb_axis,
     build_posed_meshes,
+    mirror_map_from_poses,
     solve_poses_stages3_4,
 )
 
@@ -61,8 +63,18 @@ def solve_stages3_4_with_quality_gate(
                 u_t_eff = u_t.copy()
                 if p.flip_raw_x:
                     u_t_eff[0] = -u_t_eff[0]
-                ext_p = float(np.max(gm.mesh.vertices.max(0) - gm.mesh.vertices.min(0)) * float(np.max(p.scale)))
-                u_l = _local_base_limb_axis(b_v, p.trans, max(0.60 * ext_p, 0.08 * b_ext_g), base_norms_np=b_n)
+                ext_vec_p = (gm.mesh.vertices.max(0) - gm.mesh.vertices.min(0)) * p.scale
+                ext_p = float(np.max(ext_vec_p))
+                lumen_p = 0.5 * float(np.min(ext_vec_p))
+                u_l = _local_base_limb_axis(
+                    b_v,
+                    p.trans,
+                    max(0.60 * ext_p, 0.08 * b_ext_g),
+                    base_norms_np=b_n,
+                    base_bvh=base_gpu.bvh_local,
+                    lumen_rad=lumen_p,
+                    base_is_watertight=base_gpu.is_watertight,
+                )
                 if u_l is not None:
                     ang_deg = float(np.degrees(np.arccos(np.clip(abs(float(np.dot(p.rot @ u_t_eff, u_l))), 0.0, 1.0))))
                     if ang_deg > 35.0:
@@ -85,11 +97,18 @@ def solve_stages3_4_with_quality_gate(
                 u_t_eff = u_t.copy()
                 if p.flip_raw_x:
                     u_t_eff[0] = -u_t_eff[0]
-                ext_p = float(
-                    np.max(parts_gpu[pn].mesh.vertices.max(0) - parts_gpu[pn].mesh.vertices.min(0))
-                    * float(np.max(p.scale))
+                ext_vec_p = (parts_gpu[pn].mesh.vertices.max(0) - parts_gpu[pn].mesh.vertices.min(0)) * p.scale
+                ext_p = float(np.max(ext_vec_p))
+                lumen_p = 0.5 * float(np.min(ext_vec_p))
+                u_l = _local_base_limb_axis(
+                    b_v,
+                    p.trans,
+                    max(0.60 * ext_p, 0.08 * b_ext_g),
+                    base_norms_np=b_n,
+                    base_bvh=base_gpu.bvh_local,
+                    lumen_rad=lumen_p,
+                    base_is_watertight=base_gpu.is_watertight,
                 )
-                u_l = _local_base_limb_axis(b_v, p.trans, max(0.60 * ext_p, 0.08 * b_ext_g), base_norms_np=b_n)
                 if u_l is not None:
                     sc += 0.45 * (abs(float(np.dot(p.rot @ u_t_eff, u_l))) ** 2)
         return sc
@@ -138,7 +157,10 @@ def _assemble_scene_impl(
         ren = NvDiffRenderer(device=device)
 
     print(f"\n==================== RIGFIT-NEURAL: {pdir.name} ====================", flush=True)
-    base_m, base_asset, raw_parts, concepts, up, fwd = load_pair_scene(pdir)
+    base_m_orig, base_asset, raw_parts_orig, concepts, up, fwd = load_pair_scene(pdir)
+    scene_norm = compute_scene_normalization(base_m_orig)
+    base_m = scene_norm.normalize_mesh(base_m_orig, recenter_scene=True)
+    raw_parts = {k: scene_norm.normalize_mesh(m, recenter_scene=False) for k, m in raw_parts_orig.items()}
     base_gpu = build_gpu_mesh(base_m, "base", center=False, device=device)
     parts_gpu = {k: build_gpu_mesh(m, k, center=True, device=device) for k, m in raw_parts.items()}
 
@@ -187,6 +209,8 @@ def _assemble_scene_impl(
             run_ipctk_polish=True,
             save_proof=odir / f"stage5_{tag}.png",
             device=device,
+            poses=poses_cur,
+            mirror_of=mirror_map_from_poses(poses_cur),
         )
         return poses_cur, def_cur, dt34
 
@@ -199,6 +223,7 @@ def _assemble_scene_impl(
             base_m, def_res.meshes, gr.part_order, cal, ren,
             cache_path=cache_dir / "stage6_critic_pass1.json",
             device=device,
+            mirror_of=mirror_map_from_poses(poses),
         )
         if allow_repair:
             overrides: dict[str, dict] = {}
@@ -215,6 +240,7 @@ def _assemble_scene_impl(
                     base_m, def_res2.meshes, gr.part_order, cal, ren,
                     cache_path=cache_dir / "stage6_critic_pass2.json",
                     device=device,
+                    mirror_of=mirror_map_from_poses(poses2),
                 )
                 mean1 = sum(p.score for p in critic.parts.values()) / max(len(critic.parts), 1)
                 mean2 = sum(p.score for p in critic2.parts.values()) / max(len(critic2.parts), 1)
@@ -234,8 +260,9 @@ def _assemble_scene_impl(
                         flush=True,
                     )
 
+    final_world_meshes = [scene_norm.denormalize_mesh(m) for m in def_res.meshes]
     glb_path = export_assembled_glb(
-        base_m, def_res.meshes, odir / f"{pdir.name}_assembled.glb", skeleton=base_asset.skeleton
+        base_m_orig, final_world_meshes, odir / f"{pdir.name}_assembled.glb", skeleton=base_asset.skeleton
     )
     total_s = time.perf_counter() - t_total
 

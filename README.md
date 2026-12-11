@@ -28,7 +28,7 @@ One generic pipeline across characters, stylized models, quadrupeds, creatures, 
 
 | Method | Ranger Hits ↓ | Warhorse Hits ↓ | Mech Hits ↓ | Notes |
 |---|---:|---:|---:|---|
-| **RigFit (Ours)** | **7,066** | **13,412** | **11,742** | 53%–96% fewer crossings; 0% rigid geometry distortion |
+| **RigFit (Ours)** | **8,577** | **6,021** | **9,714** | 65%–96% fewer crossings; 0% rigid geometry distortion |
 | Raw Placement | 39,594 | 28,565 | 27,419 | Clipping and mis-scaled parts |
 | Blender SW + DT | 172,251 | 100,231 | 80,256 | Shrinkwrap crushes armor and cloth into base |
 | RSWT + ARAP | 198,094 | 31,794 | 72,711 | High penetration and 106%–210% surface strain |

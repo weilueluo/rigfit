@@ -58,6 +58,7 @@ def _render_critic_sheet(
     cal_views: dict[str, CalibratedConceptView],
     ren: NvDiffRenderer,
     device: str = "cuda",
+    mirror_of: dict[str, str] | None = None,
 ) -> tuple[np.ndarray, dict[str, str]]:
     """Render 3-row visual critique sheet + return mapping {'PART_1': (pname, COLOR_NAME)}."""
     vnames = [vn for vn in CARDINAL_VIEWS if vn in cal_views]
@@ -83,8 +84,9 @@ def _render_critic_sheet(
         tag_to_name[tag] = pn
         legend_parts.append(f"{tag}={cname}")
 
+    ms = mirror_of if mirror_of is not None else {}
     for m, gm in zip(part_meshes, part_gpus):
-        bn = m.name[:-7] if m.name.endswith("_mirror") else m.name
+        bn = ms.get(m.name, m.name[:-7] if (mirror_of is None and m.name.endswith("_mirror")) else m.name)
         ci = idx_map.get(bn, 0)
         col = _PART_COLORS[ci % len(_PART_COLORS)]
         v_list.append(gm.verts_full)
@@ -183,10 +185,13 @@ def critique_assembly_stage6(
     ren: NvDiffRenderer,
     cache_path: str | Path | None = None,
     device: str = "cuda",
+    mirror_of: dict[str, str] | None = None,
 ) -> CriticResult:
     """Run Gemini 3.1 Pro visual QA critique across all 4 views."""
     t0 = time.perf_counter()
-    sheet, tag_to_name = _render_critic_sheet(base_mesh, part_meshes, part_order, cal_views, ren, device=device)
+    sheet, tag_to_name = _render_critic_sheet(
+        base_mesh, part_meshes, part_order, cal_views, ren, device=device, mirror_of=mirror_of
+    )
     tags = [f"PART_{i + 1}" for i in range(len(part_order))]
     legend_str = ", ".join(f"PART_{i + 1}={_COLOR_NAMES[i % len(_COLOR_NAMES)]}" for i in range(len(part_order)))
 

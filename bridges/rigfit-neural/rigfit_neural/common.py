@@ -209,6 +209,45 @@ class GpuMesh:
     sym_axes: dict[int, float]          # local axis -> bilateral mirror error
 
 
+CANONICAL_BASE_DIAG: float = 2.0
+
+
+@dataclass(frozen=True)
+class SceneNormalization:
+    """Exact reversible similarity transform mapping any scene to canonical unit diagonal."""
+
+    center: np.ndarray
+    scale: float
+    target_diag: float = CANONICAL_BASE_DIAG
+
+    def normalize_mesh(self, mesh: Mesh, recenter_scene: bool = True) -> Mesh:
+        inv_s = 1.0 / max(float(self.scale), 1e-9)
+        v = np.asarray(mesh.vertices, dtype=np.float64)
+        v_new = (v - self.center[None, :]) * inv_s if recenter_scene else (v * inv_s)
+        return replace(mesh, vertices=np.ascontiguousarray(v_new, dtype=np.float64))
+
+    def denormalize_mesh(self, mesh: Mesh) -> Mesh:
+        v = np.asarray(mesh.vertices, dtype=np.float64)
+        v_new = v * float(self.scale) + self.center[None, :]
+        return replace(mesh, vertices=np.ascontiguousarray(v_new, dtype=np.float64))
+
+    def denormalize_point(self, pt: np.ndarray) -> np.ndarray:
+        return np.asarray(pt, dtype=np.float64) * float(self.scale) + self.center
+
+
+def compute_scene_normalization(
+    base_mesh: Mesh, target_diag: float = CANONICAL_BASE_DIAG
+) -> SceneNormalization:
+    """Compute similarity normalization centering base AABB at origin with diagonal == target_diag."""
+    v = np.asarray(base_mesh.vertices, dtype=np.float64)
+    vmin, vmax = v.min(axis=0), v.max(axis=0)
+    center = 0.5 * (vmin + vmax)
+    diag = max(float(np.linalg.norm(vmax - vmin)), 1e-6)
+    return SceneNormalization(
+        center=center, scale=diag / float(target_diag), target_diag=float(target_diag)
+    )
+
+
 def _mesh_open_edges(faces: np.ndarray) -> int:
     e01 = np.sort(faces[:, [0, 1]], axis=1)
     e12 = np.sort(faces[:, [1, 2]], axis=1)
@@ -216,6 +255,29 @@ def _mesh_open_edges(faces: np.ndarray) -> int:
     edges = np.concatenate([e01, e12, e20], axis=0)
     _, counts = np.unique(edges, axis=0, return_counts=True)
     return int((counts == 1).sum())
+
+
+def _mesh_open_edge_fraction(verts: np.ndarray, faces: np.ndarray) -> float:
+    """Resolution- and UV-seam-invariant topological open-edge fraction in [0, 1]."""
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    if len(v) == 0 or len(f) == 0:
+        return 1.0
+    vmin = v.min(axis=0)
+    ext = max(float(np.linalg.norm(v.max(axis=0) - vmin)), 1e-8)
+    q = np.rint((v - vmin) / (1e-5 * ext)).astype(np.int64)
+    _, inv = np.unique(q, axis=0, return_inverse=True)
+    fw = inv[f]
+    valid = (fw[:, 0] != fw[:, 1]) & (fw[:, 1] != fw[:, 2]) & (fw[:, 2] != fw[:, 0])
+    fw = fw[valid]
+    if len(fw) == 0:
+        return 1.0
+    e01 = np.sort(fw[:, [0, 1]], axis=1)
+    e12 = np.sort(fw[:, [1, 2]], axis=1)
+    e20 = np.sort(fw[:, [2, 0]], axis=1)
+    edges = np.concatenate([e01, e12, e20], axis=0)
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return float((counts == 1).sum()) / float(max(len(counts), 1))
 
 
 def _measure_local_symmetry(verts_c: np.ndarray) -> dict[int, float]:
@@ -362,7 +424,7 @@ def build_gpu_mesh(
         sample_pts=torch.tensor(spts.astype(np.float32), device=device, dtype=torch.float32),
         sample_edges_a=torch.tensor(ea, device=device, dtype=torch.float32),
         sample_edges_b=torch.tensor(eb, device=device, dtype=torch.float32),
-        is_watertight=(_mesh_open_edges(f_raw) < 10),
+        is_watertight=(_mesh_open_edge_fraction(v_raw, f_raw) < 0.02),
         sym_axes=_measure_local_symmetry(v_c),
     )
 
@@ -426,8 +488,17 @@ class OrthoCamera:
     center_3d: np.ndarray # (3,) world point mapped to image center
     px_per_m: float       # pixels per meter at img_size
     img_size: int         # square image resolution (e.g. 512)
+    z_half: float | None = None
 
-    def world_to_clip(self, verts: torch.Tensor, z_half: float = 4.0) -> torch.Tensor:
+    @property
+    def effective_z_half(self) -> float:
+        """Dynamic depth clip half-span scaling linearly with camera frustum width."""
+        if self.z_half is not None and float(self.z_half) > 0.0:
+            return float(self.z_half)
+        view_span = float(self.img_size) / max(float(self.px_per_m), 1e-8)
+        return max(2.5 * view_span, 1e-3)
+
+    def world_to_clip(self, verts: torch.Tensor, z_half: float | None = None) -> torch.Tensor:
         """Transform world vertices [..., V, 3] -> nvdiffrast clip coords [..., V, 4].
         nvdiffrast convention: row 0 = TOP of image corresponds to y_ndc = -1,
         col 0 = LEFT corresponds to x_ndc = -1, closer to camera = smaller z_ndc.
@@ -438,10 +509,11 @@ class OrthoCamera:
         d = torch.tensor(self.ray, device=dev, dtype=dt)
         c = torch.tensor(self.center_3d, device=dev, dtype=dt)
         half_m = 0.5 * float(self.img_size) / float(self.px_per_m)
+        zh = float(z_half) if z_half is not None else self.effective_z_half
         rel = verts - c
         x = (rel * r).sum(dim=-1) / half_m
         y = -(rel * u).sum(dim=-1) / half_m
-        z = (rel * d).sum(dim=-1) / float(z_half)
+        z = (rel * d).sum(dim=-1) / zh
         w = torch.ones_like(x)
         return torch.stack([x, y, z, w], dim=-1)
 
@@ -555,10 +627,13 @@ class NvDiffRenderer:
         half_ms = torch.tensor(
             [0.5 * float(c.img_size) / float(c.px_per_m) for c in cams], device=dev, dtype=dt
         ).view(1, V, 1)
+        z_halves = torch.tensor(
+            [c.effective_z_half for c in cams], device=dev, dtype=dt
+        ).view(1, V, 1)
         rel = verts_poses[:, None, :, :] - cs[None, :, None, :]  # (P, V, Vm, 3)
         x = (rel * rs[None, :, None, :]).sum(dim=-1) / half_ms
         y = -(rel * us[None, :, None, :]).sum(dim=-1) / half_ms
-        z = (rel * ds[None, :, None, :]).sum(dim=-1) / 4.0
+        z = (rel * ds[None, :, None, :]).sum(dim=-1) / z_halves
         w = torch.ones_like(x)
         clips = torch.stack([x, y, z, w], dim=-1).reshape(P * V, Vm, 4).contiguous()
 
@@ -755,13 +830,27 @@ def transform_mesh_aniso(
     """Apply anisotropic 9-DoF transform v' = ((v - c) * s) @ R^T + t preserving normals cleanly."""
     v_new = ((mesh.vertices - center_old[None, :]) * scale[None, :]) @ rot.T + trans[None, :]
     attrs = dict(mesh.attributes)
-    inv_s = 1.0 / np.maximum(scale, 1e-6)
-    for key in ("NORMAL", "TANGENT"):
-        if key in attrs:
-            old = attrs[key]
-            r = unit((old[:, :3] * inv_s[None, :]) @ rot.T)
-            attrs[key] = r if key == "NORMAL" else np.column_stack((r, old[:, 3]))
-    return replace(mesh, vertices=v_new, attributes=attrs)
+    inv_s = 1.0 / np.maximum(np.abs(scale), 1e-6) * np.where(scale < 0, -1.0, 1.0)
+    det_j = float(np.linalg.det(rot)) * float(np.prod(scale))
+    faces = mesh.faces[:, [0, 2, 1]].copy() if det_j < 0 else mesh.faces
+    n_new: np.ndarray | None = None
+    if "NORMAL" in attrs:
+        old_n = attrs["NORMAL"]
+        n_dir = (old_n[:, :3] * inv_s[None, :]) @ rot.T
+        if det_j < 0:
+            n_dir = -n_dir
+        n_new = unit(n_dir)
+        attrs["NORMAL"] = n_new
+    if "TANGENT" in attrs:
+        old_t = attrs["TANGENT"]
+        # Tangents are contravariant surface vectors -> transform by forward Jacobian (R @ diag(s))
+        t_dir = (old_t[:, :3] * scale[None, :]) @ rot.T
+        if n_new is not None and len(n_new) == len(t_dir):
+            t_dir = t_dir - np.sum(t_dir * n_new, axis=1, keepdims=True) * n_new
+        t_dir = unit(t_dir)
+        w_sign = old_t[:, 3] * (-1.0 if det_j < 0 else 1.0)
+        attrs["TANGENT"] = np.column_stack((t_dir, w_sign))
+    return replace(mesh, vertices=v_new, faces=faces, attributes=attrs)
 
 
 def mirror_mesh_plane(mesh: Mesh, side_axis: np.ndarray, mid_side: float) -> Mesh:

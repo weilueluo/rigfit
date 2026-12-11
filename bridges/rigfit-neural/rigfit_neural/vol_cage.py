@@ -111,6 +111,46 @@ def simplify_proxy(verts: np.ndarray, faces: np.ndarray, target_tris: int = 3200
     return np.asarray(pv, dtype=np.float32), np.asarray(pf, dtype=np.int32)
 
 
+def _compute_vertex_crease_ratio(verts: np.ndarray, faces: np.ndarray, angle_deg: float = 55.0) -> np.ndarray:
+    """Fraction of adjacent interior edges per vertex whose dihedral angle exceeds `angle_deg`."""
+    n_v = len(verts)
+    if n_v == 0 or len(faces) == 0:
+        return np.zeros(n_v, dtype=np.float32)
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    fn_n = np.linalg.norm(fn, axis=1, keepdims=True)
+    fn = fn / np.maximum(fn_n, 1e-12)
+
+    # Edge-to-face adjacency for dihedral angles (np.tile matches concatenated [e0, e1, e2] order)
+    f_edges = np.concatenate(
+        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
+    )
+    f_ids = np.tile(np.arange(len(faces)), 3)
+    e_min = np.minimum(f_edges[:, 0], f_edges[:, 1])
+    e_max = np.maximum(f_edges[:, 0], f_edges[:, 1])
+    keys = e_min.astype(np.int64) * (n_v + 1) + e_max.astype(np.int64)
+    order = np.argsort(keys)
+    ks = keys[order]
+    fs = f_ids[order]
+    es = f_edges[order]
+    same = ks[:-1] == ks[1:]
+    sharp_v = np.zeros(n_v, dtype=np.float32)
+    deg_v = np.zeros(n_v, dtype=np.float32)
+    if same.any():
+        idx = np.flatnonzero(same)
+        dots = np.clip(np.einsum("ij,ij->i", fn[fs[idx]], fn[fs[idx + 1]]), -1.0, 1.0)
+        is_sharp = (dots < np.cos(np.deg2rad(angle_deg))).astype(np.float32)
+        va = es[idx, 0]
+        vb = es[idx, 1]
+        np.add.at(sharp_v, va, is_sharp)
+        np.add.at(sharp_v, vb, is_sharp)
+        np.add.at(deg_v, va, 1.0)
+        np.add.at(deg_v, vb, 1.0)
+    return sharp_v / np.maximum(deg_v, 1.0)
+
+
 def estimate_local_stiffness(
     verts: np.ndarray, faces: np.ndarray, base_scale: float, device: str = "cuda"
 ) -> tuple[np.ndarray, dict[str, float]]:
@@ -122,7 +162,6 @@ def estimate_local_stiffness(
       2) Hard-surface sharpness / dihedral crease ratio in local neighborhoods.
       3) Surface-area-to-bounding-volume compactness.
     """
-    n_v = len(verts)
     vn = vertex_normals(verts, faces).astype(np.float32)
     bvh = WarpMeshBVH(verts, faces, device=device)
 
@@ -138,40 +177,7 @@ def estimate_local_stiffness(
     thick = np.where(hit_ok, t_np + eps, 0.008 * base_scale)
     thick_rel = thick / max(base_scale, 1e-6)  # ~0.004-0.008 cloth, 0.015-0.060 solid/armor
 
-    # Local dihedral crease sharpness per vertex
-    v0 = verts[faces[:, 0]]
-    v1 = verts[faces[:, 1]]
-    v2 = verts[faces[:, 2]]
-    fn = np.cross(v1 - v0, v2 - v0)
-    fn_n = np.linalg.norm(fn, axis=1, keepdims=True)
-    fn = fn / np.maximum(fn_n, 1e-12)
-
-    # Edge-to-face adjacency for dihedral angles
-    f_edges = np.concatenate(
-        [faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=0
-    )
-    f_ids = np.repeat(np.arange(len(faces)), 3)
-    e_min = np.minimum(f_edges[:, 0], f_edges[:, 1])
-    e_max = np.maximum(f_edges[:, 0], f_edges[:, 1])
-    keys = e_min.astype(np.int64) * (n_v + 1) + e_max.astype(np.int64)
-    order = np.argsort(keys)
-    ks = keys[order]
-    fs = f_ids[order]
-    es = f_edges[order]
-    same = ks[:-1] == ks[1:]
-    sharp_v = np.zeros(n_v, dtype=np.float32)
-    deg_v = np.zeros(n_v, dtype=np.float32)
-    if same.any():
-        idx = np.flatnonzero(same)
-        dots = np.clip(np.einsum("ij,ij->i", fn[fs[idx]], fn[fs[idx + 1]]), -1.0, 1.0)
-        is_sharp = (dots < np.cos(np.deg2rad(55.0))).astype(np.float32)
-        va = es[idx, 0]
-        vb = es[idx, 1]
-        np.add.at(sharp_v, va, is_sharp)
-        np.add.at(sharp_v, vb, is_sharp)
-        np.add.at(deg_v, va, 1.0)
-        np.add.at(deg_v, vb, 1.0)
-    crease_ratio = sharp_v / np.maximum(deg_v, 1.0)
+    crease_ratio = _compute_vertex_crease_ratio(verts, faces, angle_deg=55.0)
 
     # Mesh-level solidness indicator (median wall thickness normalized by base_scale)
     med_thick_rel = float(np.median(thick_rel[hit_ok])) if hit_ok.sum() > 50 else float(np.median(thick_rel))

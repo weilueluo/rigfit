@@ -40,7 +40,7 @@ from rigfit_neural.kinematics import (
     build_part_kinematic_spec,
 )
 from rigfit_neural.pnp_init import propose_pnp_poses_dense_dino
-from rigfit_neural.warp_bvh import warp_sdf
+from rigfit_neural.warp_bvh import WarpMeshBVH, warp_sdf
 
 
 def _sobel_xy(img_nhwc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -64,6 +64,12 @@ class PartPose9DoF:
     stage3_score: float = 0.0
     stage4_iou: float = 0.0
     ray_crossings: int = 0
+    kinematic_spec: PartKinematicSpec | None = None
+
+
+def mirror_map_from_poses(poses: dict[str, PartPose9DoF]) -> dict[str, str]:
+    """Build explicit {mirror_instance_name: source_part_name} metadata from Stage 4 poses."""
+    return {f"{pname}_mirror": pname for pname, pose in poses.items() if pose.mirror_pair}
 
 
 def _transitive_occluders(name: str, layer_edges: list[tuple[str, str]]) -> set[str]:
@@ -147,19 +153,43 @@ def _local_base_limb_axis(
     center: np.ndarray,
     radius: float,
     base_norms_np: np.ndarray | None = None,
+    base_bvh: WarpMeshBVH | None = None,
+    lumen_rad: float | None = None,
+    base_is_watertight: bool = True,
 ) -> np.ndarray | None:
     """Detect local cylindrical base-limb axis (forearm, shin, leg, torso, barrel) inside a sphere.
+
     Uses surface-normal covariance (e0 < 0.18, e1 > 0.18, e0/e1 < 0.45) when normals are supplied — works
-    for muscular/thick limbs where position PCA is spherical while rejecting flat planes (e1 ~ 0) and spheres!
+    for muscular/thick limbs where position PCA is spherical while rejecting flat planes (e1 ~ 0) and spheres.
+    When `base_bvh` is supplied, also verifies that base geometry actually occupies the tube's interior
+    lumen core so transverse/external hollow parts (cannons, exhausts, scopes, floating rings) are never
+    coaxially snapped onto an adjacent limb or torso.
     """
     d2 = ((base_verts_np - center[None, :]) ** 2).sum(axis=1)
     in_ball = d2 <= (radius * radius)
     if int(in_ball.sum()) < 40:
-        if base_norms_np is not None and len(base_verts_np) >= 80:
-            k = min(150, len(base_verts_np))
-            in_ball = np.argpartition(d2, k - 1)[:k]
+        return None
+    if base_bvh is not None:
+        r_probe = (
+            min(0.45 * float(lumen_rad), 0.25 * float(radius))
+            if lumen_rad is not None and float(lumen_rad) > 0.0
+            else 0.18 * float(radius)
+        )
+        r_probe = max(r_probe, 1e-5)
+        offs = np.array([-r_probe, 0.0, r_probe], dtype=np.float32)
+        gx, gy, gz = np.meshgrid(offs, offs, offs, indexing="ij")
+        probe = np.asarray(center, dtype=np.float32)[None, :] + np.stack(
+            [gx.ravel(), gy.ravel(), gz.ravel()], axis=-1
+        )
+        probe_t = torch.from_numpy(probe).to(device=base_bvh.device, dtype=torch.float32)
+        if base_is_watertight:
+            sd_probe, _, _ = base_bvh.query_sdf(probe_t)
+            if int((sd_probe < 0.0).sum().item()) < 2:
+                return None
         else:
-            return None
+            d_probe, _, _ = base_bvh.query_unsigned(probe_t)
+            if int((d_probe < 0.45 * r_probe).sum().item()) < 2:
+                return None
     if base_norms_np is not None:
         n_loc = base_norms_np[in_ball]
         if len(n_loc) > 4000:
@@ -297,7 +327,7 @@ def _compute_visual_hull_bbox(
         vi_c = np.clip(vi, 0, S - 1)
 
         b_dep = cv.base_depth.detach().cpu().numpy()  # clip depth in [-1, 1], 1e6 on bg
-        z_vox = ((pts - cv.cam.center_3d[None, :]) @ cv.cam.ray) / 4.0
+        z_vox = ((pts - cv.cam.center_3d[None, :]) @ cv.cam.ray) / cv.cam.effective_z_half
         occ_by_base = in_img & (b_dep[vi_c, ui_c] < 1e5) & (z_vox >= b_dep[vi_c, ui_c] - 0.015)
 
         if vn in use_active:
@@ -326,8 +356,9 @@ def _compute_visual_hull_bbox(
                 if int(hit.sum()) >= 10:
                     z_surf_near = float(np.percentile(b_dep[hit], 10))
                     z_surf_far = float(np.percentile(b_dep[hit], 85))
-                    b_ray_span = max(float(np.dot(bext, np.abs(cv.cam.ray))), 0.1)
-                    shell_pad = max(0.055 * b_ray_span, 0.08) / 4.0
+                    b_diag_vh = max(float(np.linalg.norm(bext)), 1e-6)
+                    b_ray_span = max(float(np.dot(bext, np.abs(cv.cam.ray))), 0.05 * b_diag_vh)
+                    shell_pad = max(0.055 * b_ray_span, 0.04 * b_diag_vh) / cv.cam.effective_z_half
                     single_view_depth_gate = (z_vox >= (z_surf_near - 1.35 * shell_pad)) & (
                         z_vox <= (z_surf_far + 0.85 * shell_pad)
                     )
@@ -595,6 +626,7 @@ def _init_single_part_stage3(
         masks_other[vn] = m_oth
 
     # 1. Exact 3D Visual Hull bounding boxes (visible, part-occluded, & base-occluded mounting extension)
+    b_scale_s3 = max(float(base_gpu.extent), 1e-6)
     vw_map = getattr(pg, "view_weights", None) or {vn: 1.0 for vn in vnames}
     vmin, vmax, emin, emax = _compute_visual_hull_bbox(
         masks_vis,
@@ -605,7 +637,9 @@ def _init_single_part_stage3(
         view_weights=vw_map,
         side_half_plane=(side_u, mid_side) if mirror_pair else None,
     )
-    has_occ = (float(np.max(emax - vmax)) > 0.025) or (float(np.max(vmin - emin)) > 0.025)
+    has_occ = (float(np.max(emax - vmax)) > 0.015 * b_scale_s3) or (
+        float(np.max(vmin - emin)) > 0.015 * b_scale_s3
+    )
     masks_base_occ = {}
     for vn in vnames:
         mv = masks_vis[vn]
@@ -631,7 +665,9 @@ def _init_single_part_stage3(
         view_weights=vw_map,
         side_half_plane=(side_u, mid_side) if mirror_pair else None,
     )
-    has_base_occ = (float(np.max(b_emax - emax)) > 0.025) or (float(np.max(emin - b_emin)) > 0.025)
+    has_base_occ = (float(np.max(b_emax - emax)) > 0.015 * b_scale_s3) or (
+        float(np.max(emin - b_emin)) > 0.015 * b_scale_s3
+    )
 
     # Prepare 256x256 GPU target tensors for fast global sweep
     SWEEP_RES = 256
@@ -710,13 +746,26 @@ def _init_single_part_stage3(
 
     # RC1: Universal hollow-tube axis detection (gauntlets, greaves, sleeves, cuirasses) + local base limb axis
     tube_axis_local = _detect_tube_axis(gm, device=device)
-    b_scale_s3 = float(base_gpu.extent)
-    local_limb_cache: dict[tuple[int, int, int], np.ndarray | None] = {}
+    limb_cell = max(0.02 * b_scale_s3, 1e-6)
+    local_limb_cache: dict[tuple[int, int, int, int], np.ndarray | None] = {}
 
-    def _get_local_limb(ctr_np: np.ndarray, rad: float) -> np.ndarray | None:
-        key = (int(round(ctr_np[0] * 25)), int(round(ctr_np[1] * 25)), int(round(ctr_np[2] * 25)))
+    def _get_local_limb(ctr_np: np.ndarray, rad: float, lumen_rad: float) -> np.ndarray | None:
+        key = (
+            int(round(ctr_np[0] / limb_cell)),
+            int(round(ctr_np[1] / limb_cell)),
+            int(round(ctr_np[2] / limb_cell)),
+            int(round(lumen_rad / limb_cell)),
+        )
         if key not in local_limb_cache:
-            local_limb_cache[key] = _local_base_limb_axis(b_v, ctr_np, rad, base_norms_np=b_n)
+            local_limb_cache[key] = _local_base_limb_axis(
+                b_v,
+                ctr_np,
+                rad,
+                base_norms_np=b_n,
+                base_bvh=base_gpu.bvh_local,
+                lumen_rad=lumen_rad,
+                base_is_watertight=base_gpu.is_watertight,
+            )
         return local_limb_cache[key]
 
     base_ea = base_gpu.sample_edges_a
@@ -796,9 +845,10 @@ def _init_single_part_stage3(
             sym_sc = max(abs(float(np.dot(R_np[:, ax], side_u))) for ax in sym_axes_valid)
         tube_pen = 0.0
         if tube_axis_local is not None:
-            h_ext = np.maximum(b_hi - b_lo, 0.02)
+            h_ext = np.maximum(b_hi - b_lo, 0.01 * b_scale_s3)
             rad = max(0.60 * float(np.max(h_ext)), 0.08 * b_scale_s3)
-            u_limb = _get_local_limb(t_np, rad)
+            lumen_rad = 0.5 * float(np.min(h_ext))
+            u_limb = _get_local_limb(t_np, rad, lumen_rad)
             if u_limb is not None:
                 u_loc = tube_axis_local.copy()
                 if flip_x:
@@ -1809,12 +1859,26 @@ def solve_poses_stages3_4(
     fx_diag_s4 = torch.tensor([-1.0, 1.0, 1.0], device=device, dtype=torch.float32)
     layer_pair_idx_set = {(o, i) for o, i in layer_idx_edges} | {(i, o) for o, i in layer_idx_edges}
     b_n_s4 = base_gpu.norms_full.detach().cpu().numpy().astype(np.float32)
+    b_scale_s4 = max(float(base_gpu.extent), 1e-6)
+    z_half_s4_v = torch.tensor(
+        [c.effective_z_half for c in cams], device=device, dtype=torch.float32
+    ).view(V, 1, 1)
     part_limb_target: list[torch.Tensor | None] = []
     for ki, pname in enumerate(part_order):
         if part_tube_local_list[ki] is not None:
             p = poses[pname]
-            ext_k = float(np.max(parts_gpu[pname].mesh.vertices.max(0) - parts_gpu[pname].mesh.vertices.min(0)) * float(np.max(p.scale)))
-            u_l = _local_base_limb_axis(b_v, p.trans, max(0.60 * ext_k, 0.08 * float(base_gpu.extent)), base_norms_np=b_n_s4)
+            ext_vec_k = (parts_gpu[pname].mesh.vertices.max(0) - parts_gpu[pname].mesh.vertices.min(0)) * p.scale
+            ext_k = float(np.max(ext_vec_k))
+            lumen_k = 0.5 * float(np.min(ext_vec_k))
+            u_l = _local_base_limb_axis(
+                b_v,
+                p.trans,
+                max(0.60 * ext_k, 0.08 * b_scale_s4),
+                base_norms_np=b_n_s4,
+                base_bvh=base_gpu.bvh_local,
+                lumen_rad=lumen_k,
+                base_is_watertight=base_gpu.is_watertight,
+            )
             part_limb_target.append(torch.tensor(u_l, device=device, dtype=torch.float32) if u_l is not None else None)
         else:
             part_limb_target.append(None)
@@ -1977,8 +2041,10 @@ def solve_poses_stages3_4(
                 vw_k = rob_view_w.get(ki, part_view_w_list[ki])
                 vw_t = torch.tensor(vw_k, device=device, dtype=torch.float32).view(V, 1, 1)
                 # Exact Base-Limb Occlusion Discount (tightened to 0.35 floor so hidden parts cannot grow for free!)
+                z_back_tol = (0.008 * b_scale_s4) / z_half_s4_v
+                z_front_tol = (0.012 * b_scale_s4) / z_half_s4_v
                 occ_by_base_limb = (
-                    (z_k_256.detach() > (base_z_256 + 0.004))
+                    (z_k_256.detach() > (base_z_256 + z_back_tol))
                     & (base_a_256 > 0.5)
                     & (target_base_256 > 0.5)
                 )
@@ -1989,7 +2055,7 @@ def solve_poses_stages3_4(
                 l_out = (l_out_map.sum(dim=(1, 2)) / (ak.sum(dim=(1, 2)) + 30.0)).mean()
                 # 1b) Visible bare-base preservation: never let a front-facing part cover pixels where the
                 #     concept unmistakably shows bare base (eyes/face under a helmet/hood, carved frame sides!)
-                in_front_of_base = (z_k_256.detach() <= (base_z_256 + 0.006)) | (base_a_256 < 0.5)
+                in_front_of_base = (z_k_256.detach() <= (base_z_256 + z_front_tol)) | (base_a_256 < 0.5)
                 base_cov_map = ak * vw_t * (1.0 - ma_256) * target_base_256 * in_front_of_base.float() * (0.65 + 14.0 * dt_256)
                 l_base_cov = (base_cov_map.sum(dim=(1, 2)) / (ak.sum(dim=(1, 2)) + 30.0)).mean()
                 # 2) Per-view whole-character empty-background barrier (always active: even thin edge-on
@@ -2035,10 +2101,13 @@ def solve_poses_stages3_4(
                         d_min = torch.cdist(t_ndc, v_ndc).min(dim=1).values
                         l_recall_terms.append(vw_k[vi] * frac_u * (d_min.mean() + 2.5 * (d_min * d_min).mean()))
                 l_recall = torch.stack(l_recall_terms).mean() if l_recall_terms else torch.tensor(0.0, device=device)
-                # 5) Meters-Scaled Differentiable Z-Visibility Loss
+                # 5) Scale-Normalized Differentiable Z-Visibility Loss
                 is_occl = (z_k_256.detach() > (z_win_256 + 1e-4)).float()
                 vis_cov = (rk[..., 3] > 0).float() * (mv_256 > 0.5).float() * v_win_256 * vw_t
-                z_behind_m = F.relu((z_k_256 - z_win_256) * 4.0 + 0.004) * vis_cov * is_occl
+                z_behind_m = (
+                    F.relu((z_k_256 - z_win_256) * z_half_s4_v + 0.002 * b_scale_s4)
+                    / max(0.5 * b_scale_s4, 1e-4)
+                ) * vis_cov * is_occl
                 l_zvis = (3.5 * z_behind_m + 45.0 * (z_behind_m * z_behind_m)).sum() / (vis_cov.sum() + 20.0)
                 loss_dt = loss_dt + 1.15 * l_out + 0.85 * l_base_cov + 3.6 * bg_spill + 1.15 * l_in_dice + 0.75 * l_recall + l_zvis
             loss_dt = loss_dt / max(K, 1)
@@ -2452,6 +2521,7 @@ def solve_poses_stages3_4(
                 stage3_score=poses[pname].stage3_score,
                 stage4_iou=iou,
                 ray_crossings=cc,
+                kinematic_spec=spec_k,
             )
             print(
                 f"  [Stage 4] {pname:18s}: joint_IoU={iou:.3f}  [{spec_k.kinematic_class[:5]}/{spec_k.attachment_mode[:6]}]  "
@@ -2490,6 +2560,11 @@ def build_posed_meshes(
                 n = attrs["NORMAL"].copy()
                 n[:, 0] = -n[:, 0]
                 attrs["NORMAL"] = unit(n)
+            if "TANGENT" in attrs:
+                t = attrs["TANGENT"].copy()
+                t[:, 0] = -t[:, 0]
+                t[:, 3] = -t[:, 3]
+                attrs["TANGENT"] = t
             m = replace(m, vertices=v, faces=f, attributes=attrs)
         m_placed = transform_mesh_aniso(
             m, pose.rot.astype(np.float64), pose.scale.astype(np.float64), mid, pose.trans.astype(np.float64)
