@@ -3,14 +3,11 @@ root_package = rigfit
 include_external_packages = True
 
 [importlinter:contract:core]
-name = Core contains no adapters, orchestration or host runtimes
+name = Core contains pure geometry primitives without codecs, GPU pipeline, or host runtimes
 type = forbidden
 source_modules = rigfit.core
 forbidden_modules =
-    rigfit.ports
     rigfit.codecs
-    rigfit.presets
-    rigfit.stages
     rigfit.pipeline
     rigfit.cli
     bridges
@@ -19,51 +16,31 @@ forbidden_modules =
     unreal
     bpy
     torch
+    cv2
+    warp
+    nvdiffrast
     igl
 
-[importlinter:contract:ports]
-name = Ports depend only on core
-type = forbidden
-source_modules = rigfit.ports
-forbidden_modules =
-    rigfit.codecs
-    rigfit.presets
-    rigfit.stages
-    rigfit.pipeline
-    rigfit.cli
-
-[importlinter:contract:stages]
-name = Stages consume ports without domain or file adapters
-type = forbidden
-source_modules = rigfit.stages
-forbidden_modules =
-    rigfit.presets
-    rigfit.codecs
-    rigfit.pipeline
-    rigfit.cli
-
-[importlinter:contract:presets]
-name = Presets resolve conventions without invoking stages
-type = forbidden
-source_modules = rigfit.presets
-forbidden_modules =
-    rigfit.stages
-    rigfit.codecs
-    rigfit.pipeline
-    rigfit.cli
-
 [importlinter:contract:codecs]
-name = Codecs do not import fitting or presets
+name = Codecs do not import the GPU pipeline or host runtimes
 type = forbidden
 source_modules = rigfit.codecs
 forbidden_modules =
-    rigfit.presets
-    rigfit.stages
     rigfit.pipeline
     rigfit.cli
+    bridges
+    rigfit_blender
+    rigfit_unreal_import
+    unreal
+    bpy
+    torch
+    cv2
+    warp
+    nvdiffrast
+    igl
 
 [importlinter:contract:hosts]
-name = Host bridges and excluded numerical runtimes stay outside rigfit
+name = Host bridges and excluded runtimes stay outside rigfit
 type = forbidden
 source_modules = rigfit
 forbidden_modules =
@@ -73,8 +50,5 @@ forbidden_modules =
     bpy
     unreal
     igl
-    torch
-    cv2
     pymeshfix
     ultralytics
-    pyamg

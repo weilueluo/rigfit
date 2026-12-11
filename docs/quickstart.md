@@ -1,98 +1,113 @@
 # Quickstart
 
-This tutorial fits two parts onto a rigged GLB base, checks the contact report, and inspects the output without an editor or concept images.
+Assemble unplaced 3D part meshes (from Tripo3D, Hunyuan3D, Meshy, or artist exports) onto any bare 3D base mesh guided by turnaround concept images.
 
-## 1. Install
+## 1. Requirements
 
-Install the package with the contact extra for accelerated `S5` clearance:
+- **Python 3.11+**
+- **NVIDIA CUDA GPU** (8+ GB VRAM recommended) for Stages 1–5
+- **`GEMINI_API_KEY`** environment variable for Stage 2 semantic multi-view grounding (and optional `--critic` Stage 6 check)
 
-```console
-python -m pip install "rigfit[contact]"
+> **Lightweight CPU install:** `pip install -e .` installs the pure-Python GLB/OBJ codecs and `rigfit inspect` without pulling PyTorch or CUDA dependencies.
+
+## 2. Install
+
+```bash
+git clone https://github.com/weilueluo/rigfit.git
+cd rigfit
+
+# Install RigFit with GPU pipeline dependencies (PyTorch, DINOv2, SAM 2, Warp, ipctk)
+pip install -e ".[gpu]"
+
+# Install NVIDIA nvdiffrast (separate non-commercial research license)
+pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffrast.git
 ```
 
-From a local checkout:
+## 3. Prepare a Scene Directory
 
-```console
-python -m pip install -e ".[contact]"
+Create a folder containing your base mesh, unplaced parts, turnaround concept views, and coordinate-axis metadata:
+
+```text
+my_character/
+├── meta.json
+├── base.glb
+├── views/
+│   ├── front.png
+│   ├── left.png
+│   ├── back.png
+│   └── right.png
+└── parts_raw/
+    ├── hat.glb
+    ├── cloak.glb
+    └── boots.glb
 ```
 
-Without `[contact]`, `rigfit` runs on NumPy, SciPy, Pillow, and trimesh and falls back from `S5` to `S2`. On headless Linux containers, Open3D's wheel also expects `libegl1`, `libgl1`, and `libgomp1` (`sudo apt-get install -y libegl1 libgl1 libgomp1`).
-
-## 2. Write an assembly manifest
-
-Create `assembly.json` next to your mesh files. Paths are resolved relative to the manifest file.
+`meta.json` specifies the base mesh's up and forward axes (glTF default is `+Y` up, `+Z` forward):
 
 ```json
 {
-  "version": 1,
-  "base": "base_character.glb",
-  "preset": "humanoid",
-  "parts": [
-    {
-      "name": "tunic",
-      "mesh": "tunic.glb",
-      "mode": "cloth",
-      "layer": 1,
-      "bones": ["spine_01", "spine_02", "pelvis"]
-    },
-    {
-      "name": "cuirass",
-      "mesh": "cuirass.glb",
-      "mode": "rigid",
-      "layer": 2,
-      "over": ["tunic"],
-      "bones": ["spine_02"]
-    }
-  ]
+  "up_axis": "+Y",
+  "forward_axis": "+Z"
 }
 ```
 
-Use `"preset": "quadruped"` for four-legged rigs, or `"preset": "generic"` with explicit joint names or `[x, y, z]` sockets for mechs, creatures, and static props.
+- **Views:** Provide canonical orthographic turnaround PNGs (`front`, `left`, `back`, `right`). At least `front.png` is required; all 4 views give the highest 3D accuracy.
+- **Parts:** Place one `.glb` per part in `parts_raw/`. Bilateral mirror pairs (e.g., left and right boots or shoulder guards) can be supplied either as a single mesh or as a symmetric pair — Stage 2 automatically detects bilateral pairs from the concept views.
 
-## 3. Run a fit from the CLI
+## 4. Run via CLI
 
-```console
-rigfit fit assembly.json --output fitted.glb --report fit.json
-rigfit inspect fitted.glb
+```bash
+export GEMINI_API_KEY="your-key"
+
+# Assemble one or more scenes
+rigfit assemble my_character --out rigfit_out
+
+# Optional: run Stage 6 VLM visual critic after assembly
+rigfit assemble my_character --out rigfit_out --critic
+
+# Inspect any GLB/OBJ mesh (mesh counts, rig joints, animations)
+rigfit inspect rigfit_out/my_character/my_character_assembled.glb
 ```
 
-When culling (`C1` or `C2`) removes occluded base triangles, `rigfit` writes two files:
+### Outputs
 
-- `fitted.glb` — the display assembly with PBR materials, UVs, skin weights, and embedded animations preserved.
-- `fitted.unculled.glb` — the full unculled base for contact QA.
+Each scene writes to `<out>/<scene_name>/`:
 
-Verify the exported file against its unculled reference at any time:
+| File | Description |
+|---|---|
+| `<scene_name>_assembled.glb` | Final modular GLB with base mesh (original skeleton preserved) + all fitted parts |
+| `stage5_final.png` | 4-view turnaround proof render comparing concept vs. assembled 3D result |
+| `report.json` | Stage timings, exact before/after triangle crossings, layer DAG, and optional critic scores |
 
-```console
-rigfit qa fitted.glb --reference fitted.unculled.glb
-```
-
-## 4. Call the Python API
+## 5. Run from Python
 
 ```python
-from rigfit import FitConfig, PartSpec, fit
+from rigfit import assemble_scene
 
-result = fit(
-    "base_character.glb",
-    [
-        PartSpec("tunic", "tunic.glb", mode="cloth", layer=1, bones=("spine_01", "spine_02")),
-        PartSpec("cuirass", "cuirass.glb", mode="rigid", layer=2, over=("tunic",), bones=("spine_02",)),
-    ],
-    preset="humanoid",
-    config=FitConfig(placement="P0", contact="S5", weights="W2", culling="C2"),
-    output="fitted.glb",
-    report="fit.json",
+report = assemble_scene(
+    scene_dir="my_character",
+    out_dir="rigfit_out/my_character",
+    run_critic=False,
+    device="cuda",
 )
-
-print("status:", result.report.status)
-print("rest crossings:", result.report.qa["fitted"]["raw_crossings"])
-print("worst pose crossings:", result.report.qa["pose"]["worst_raw_crossings"])
+print("GLB:", report["glb"])
+print("Crossings:", report["crossings_before"], "->", report["crossings_after"])
 ```
 
-`status == "fitted"` means every stage finished and wrote outputs. Check `result.report.qa` for remaining crossings, penetration depth, and edge strain before shipping an asset.
+To process a batch of scenes while reusing the DINOv2 model and `nvdiffrast` context across runs:
 
-## Next steps
+```python
+from rigfit import NvDiffRenderer, TorchDinoExtractor, assemble_scene
 
-- [How-to guides](guides.md) — custom species presets, solver plugins, 4-view concept input, and host bridges.
-- [Benchmarks](benchmarks.md) — measured crossings, timings, and multi-angle comparisons across 10 subjects.
-- [API and format reference](reference.md) — full manifest schema, solver parameters, and glTF limits.
+extractor = TorchDinoExtractor(device="cuda")
+renderer = NvDiffRenderer(device="cuda")
+
+for scene in ["scene_a", "scene_b"]:
+    assemble_scene(scene, f"rigfit_out/{scene}", extractor=extractor, ren=renderer)
+```
+
+## 6. Editor & Workflow Integrations
+
+- **Blender 4.2+:** Install the add-on from [`bridges/rigfit-blender/`](../bridges/rigfit-blender/README.md) to pick base/parts from the 3D Viewport and re-import the assembled GLB in one click.
+- **ComfyUI:** Load [`bridges/rigfit-comfyui/`](../bridges/rigfit-comfyui/README.md) to chain Tripo3D / Hunyuan3D / Meshy generation directly into `RigFitAssemble`.
+- **Unreal Engine:** Import the output `.glb` with [`bridges/rigfit-unreal/`](../bridges/rigfit-unreal/README.md).

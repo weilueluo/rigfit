@@ -1,6 +1,11 @@
 rigfit
 Copyright 2026 rigfit contributors
+Licensed under the Apache License, Version 2.0.
 
-The winding number implementation uses the solid angle formula of
-Van Oosterom and Strackee (1983) and the dipole expansion of Barill et al.
-(2018). No third-party winding number runtime is required.
+Third-party runtime notes:
+- GPU differentiable rendering uses nvdiffrast (NVlabs/nvdiffrast), which is
+  installed separately by the user under NVIDIA's Source Code License
+  (non-commercial research).
+- The optional Blender add-on in bridges/rigfit-blender is licensed separately
+  under GPL-3.0-or-later and communicates with rigfit strictly as an external
+  subprocess.

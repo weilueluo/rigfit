@@ -191,12 +191,6 @@ def _store_summary(props, summary: runner.AssemblySummary) -> None:
     props.last_crossings_after = (
         summary.crossings_after if summary.crossings_after is not None else -1
     )
-    props.last_p99_penetration_mm = (
-        summary.p99_penetration_mm if summary.p99_penetration_mm is not None else -1.0
-    )
-    props.last_removed_faces = (
-        summary.removed_faces if summary.removed_faces is not None else -1
-    )
     props.last_duration_s = (
         summary.duration_s if summary.duration_s is not None else -1.0
     )
@@ -204,11 +198,11 @@ def _store_summary(props, summary: runner.AssemblySummary) -> None:
 
 
 class RIGFIT_OT_check_env(bpy.types.Operator):
-    """Verify the configured Python executable and RigFit package availability."""
+    """Verify the configured Python executable and RigFit GPU package availability."""
 
     bl_idname = "rigfit.check_env"
     bl_label = "Check Environment"
-    bl_description = "Verify Python executable and rigfit / rigfit-neural availability"
+    bl_description = "Verify Python executable and rigfit / CUDA runtime availability"
 
     def execute(self, context):
         prefs = _get_preferences(context)
@@ -219,7 +213,7 @@ class RIGFIT_OT_check_env(bpy.types.Operator):
         if props is not None:
             props.env_status = result.summary_text
             props.rigfit_available = result.rigfit_available
-            props.rigfit_neural_available = result.rigfit_neural_available
+            props.gpu_ready = result.gpu_ready
 
         if result.error:
             self.report({"ERROR"}, result.summary_text)
@@ -232,12 +226,12 @@ class RIGFIT_OT_check_env(bpy.types.Operator):
 
 
 class RIGFIT_OT_assemble(bpy.types.Operator):
-    """Export Base + Parts as GLBs, invoke RigFit via subprocess, and import into RigFit_Output."""
+    """Export Base + Parts as GLBs, invoke `rigfit assemble` via subprocess, and import into RigFit_Output."""
 
     bl_idname = "rigfit.assemble"
     bl_label = "Assemble"
     bl_description = (
-        "Export Base and Parts as GLB, run RigFit subprocess, and import result into RigFit_Output"
+        "Export Base and Parts as GLB, run `rigfit assemble`, and import result into RigFit_Output"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -246,11 +240,14 @@ class RIGFIT_OT_assemble(bpy.types.Operator):
         prefs = _get_preferences(context)
         configured_py = _resolve_blender_path(prefs.python_executable) if prefs else ""
         configured_work = _resolve_blender_path(prefs.work_dir) if prefs else ""
-        timeout_s = float(prefs.timeout_seconds) if prefs else 600.0
+        timeout_s = float(prefs.timeout_seconds) if prefs else 1800.0
 
         try:
             python_exe = runner.resolve_python_executable(configured_py)
             base_objects, part_objects = _resolve_inputs(context, props)
+            views_dir = _resolve_blender_path(props.concept_views_dir)
+            if not views_dir:
+                raise ValueError("Set Concept Views Folder before running RigFit Assemble.")
         except (FileNotFoundError, ValueError) as exc:
             props.last_status = "error"
             props.last_summary = str(exc)
@@ -288,47 +285,21 @@ class RIGFIT_OT_assemble(bpy.types.Operator):
                         )
                         exported_parts.append((safe_name, part_glb))
 
-                if props.mode == "CPU_FIT":
-                    cpu_opts = runner.CpuFitOptions(
-                        preset=props.preset,
-                        contact=props.contact_solver,
-                        weights=props.weight_solver,
-                        culling=props.culling_solver,
-                        preplaced=props.preplaced,
-                    )
-                    part_entries = [
-                        runner.PartEntry(name=name, mesh=path, preplaced=props.preplaced)
-                        for name, path in exported_parts
-                    ]
-                    summary = runner.run_cpu_fit(
-                        python_exe,
-                        work_dir,
-                        base_glb,
-                        part_entries,
-                        options=cpu_opts,
-                        timeout_s=timeout_s,
-                    )
-                else:
-                    views_dir = _resolve_blender_path(props.concept_views_dir)
-                    if not views_dir:
-                        raise ValueError(
-                            "Set Concept Views Folder before running Neural Concept mode."
-                        )
-                    neural_opts = runner.NeuralFitOptions(
-                        device=props.neural_device,
-                        critic=props.neural_critic,
-                    )
-                    scene_name = runner.sanitize_name(base_objects[0].name, fallback="scene")
-                    summary = runner.run_neural_fit(
-                        python_exe,
-                        work_dir,
-                        base_glb,
-                        exported_parts,
-                        views_dir,
-                        scene_name=scene_name,
-                        options=neural_opts,
-                        timeout_s=max(timeout_s, 1800.0),
-                    )
+                opts = runner.AssembleOptions(
+                    device=props.device,
+                    critic=props.run_critic,
+                )
+                scene_name = runner.sanitize_name(base_objects[0].name, fallback="scene")
+                summary = runner.run_assemble(
+                    python_exe,
+                    work_dir,
+                    base_glb,
+                    exported_parts,
+                    views_dir,
+                    scene_name=scene_name,
+                    options=opts,
+                    timeout_s=timeout_s,
+                )
 
                 _store_summary(props, summary)
 
@@ -343,10 +314,6 @@ class RIGFIT_OT_assemble(bpy.types.Operator):
                         if imported[0].name in context.view_layer.objects:
                             context.view_layer.objects.active = imported[0]
                     self.report({"INFO"}, summary.summary_text)
-                    return {"FINISHED"}
-
-                if summary.status == "needs_hint":
-                    self.report({"WARNING"}, f"RigFit abstained: {summary.summary_text}")
                     return {"FINISHED"}
 
                 raise RuntimeError("RigFit finished without producing an output GLB.")

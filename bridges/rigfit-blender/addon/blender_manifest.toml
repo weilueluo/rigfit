@@ -1,14 +1,14 @@
 schema_version = "1.0.0"
 
 id = "rigfit_blender"
-version = "0.1.0"
+version = "0.2.0"
 name = "RigFit"
-tagline = "Fit, bind, and assemble 3D parts onto base meshes"
+tagline = "Concept-guided multi-part 3D assembly and contact fitting"
 maintainer = "RigFit Contributors"
 type = "add-on"
 
 website = "https://github.com/weilueluo/rigfit"
-tags = ["3D View", "Import-Export", "Mesh", "Rigging"]
+tags = ["3D View", "Import-Export", "Mesh"]
 
 blender_version_min = "4.2.0"
 

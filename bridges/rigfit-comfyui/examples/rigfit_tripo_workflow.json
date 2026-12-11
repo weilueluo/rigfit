@@ -165,7 +165,7 @@
     },
     {
       "id": 6,
-      "type": "RigFitAssembleNeural",
+      "type": "RigFitAssemble",
       "pos": [800, 180],
       "size": [420, 340],
       "flags": {},
@@ -230,15 +230,14 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "RigFitAssembleNeural"
+        "Node name for S&R": "RigFitAssemble"
       },
       "widgets_values": [
         "",
         "",
         "./output/rigfit_assembled",
         false,
-        "cuda",
-        "auto"
+        "cuda"
       ]
     },
     {

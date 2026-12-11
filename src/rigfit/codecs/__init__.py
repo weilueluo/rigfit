@@ -1,7 +1,6 @@
-"""Asset and assembly-manifest adapters."""
+"""Mesh and glTF/GLB asset codecs."""
 
 from .gltf import GltfCodec
 from .obj_stl import StaticMeshCodec
-from .spec_io import load_spec
 
-__all__ = ["GltfCodec", "StaticMeshCodec", "load_spec"]
+__all__ = ["GltfCodec", "StaticMeshCodec"]

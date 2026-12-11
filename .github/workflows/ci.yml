@@ -19,18 +19,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Install Open3D runtime libraries on Linux
-        if: contains(matrix.extras, 'contact') || contains(matrix.extras, 'bvh')
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgomp1
       - run: python -m pip install -e ".[${{ matrix.extras }}]"
-      - run: ruff check src tests
+      - run: ruff check src tests bridges/rigfit-blender bridges/rigfit-comfyui demos
       - run: lint-imports
       - name: Run tests and save the skin/material round trip
         env:
           RIGFIT_VALIDATION_SAMPLE: build/validation.glb
         run: |
           mkdir -p build
-          pytest -v
+          pytest -v tests bridges/rigfit-blender/tests
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

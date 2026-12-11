@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,20 +16,13 @@ CATEGORY = "RigFit"
 CARDINAL_VIEWS = ("front", "left", "back", "right")
 SCAN_EXTENSIONS = (".glb", ".obj")
 MESH_EXTENSIONS = (".glb", ".gltf", ".obj", ".ply", ".stl")
-
-PART_MODES = ["auto", "rigid", "drape", "wrap", "seat", "tube"]
-CONTACT_SOLVERS = ["S5", "S2", "S0"]
-WEIGHT_SOLVERS = ["W2", "W0"]
-CULLING_SOLVERS = ["C2", "C0"]
 DEVICES = ["cuda", "cpu"]
-PRESETS = ["auto", "humanoid", "quadruped", "generic"]
 
-_NEURAL_INSTALL_HINT = (
-    "rigfit-neural is not installed or is missing optional CUDA dependencies "
-    "(torch, nvdiffrast, warp-lang). Install it from the RigFit repository with:\n"
-    "  pip install -e bridges/rigfit-neural\n"
-    "For zero-GPU contact fitting and skinning, use the "
-    "'RigFit: CPU Contact Fitting & Skinning' (RigFitFitCPU) node instead."
+_INSTALL_HINT = (
+    "RigFit GPU dependencies (torch, transformers, warp-lang, nvdiffrast) are not installed. "
+    "Install them with:\n"
+    "  pip install -e \".[gpu]\"\n"
+    "  pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffrast.git"
 )
 
 
@@ -232,23 +224,20 @@ def _stage_as_glb(src: Path, dst: Path) -> Path:
     return dst
 
 
-def stage_neural_scene(
+def stage_scene(
     scene_dir: Path,
     base_mesh_path: Path,
     part_paths: list[Path],
     views: dict[str, Any],
-    *,
-    preset: str = "auto",
 ) -> Path:
-    """Populate a rigfit-neural scene directory (meta.json, base.glb, views/, parts_raw/)."""
+    """Populate a RigFit scene directory (meta.json, base.glb, views/, parts_raw/)."""
     scene_dir.mkdir(parents=True, exist_ok=True)
     views_dir = scene_dir / "views"
     parts_dir = scene_dir / "parts_raw"
     views_dir.mkdir(parents=True, exist_ok=True)
     parts_dir.mkdir(parents=True, exist_ok=True)
 
-    # Standard glTF 2.0 axes (+Y up, +Z forward) map via GltfCodec _C to solver (+Z up, -Y forward).
-    meta: dict[str, Any] = {"up_axis": "+Y", "forward_axis": "+Z", "preset": preset}
+    meta: dict[str, Any] = {"up_axis": "+Y", "forward_axis": "+Z"}
     source_meta_path = base_mesh_path.parent / "meta.json"
     if source_meta_path.is_file():
         try:
@@ -279,14 +268,14 @@ def stage_neural_scene(
 
 def _load_assemble_scene():
     try:
-        from rigfit_neural.pipeline import assemble_scene
+        from rigfit.pipeline.pipeline import assemble_scene
     except ImportError as exc:
-        raise RuntimeError(f"{_NEURAL_INSTALL_HINT}\nOriginal import error: {exc}") from exc
+        raise RuntimeError(f"{_INSTALL_HINT}\nOriginal import error: {exc}") from exc
     return assemble_scene
 
 
-class RigFitAssembleNeural:
-    """Concept-guided GPU multi-view 3D part placement and contact deformation via rigfit-neural."""
+class RigFitAssemble:
+    """Concept-guided multi-view 3D part placement and contact fitting via RigFit."""
 
     CATEGORY = CATEGORY
     RETURN_TYPES = ("STRING", "IMAGE", "STRING")
@@ -309,7 +298,6 @@ class RigFitAssembleNeural:
                 "output_dir": ("STRING", {"default": "", "multiline": False}),
                 "skip_deform": ("BOOLEAN", {"default": False}),
                 "device": (DEVICES, {"default": "cuda"}),
-                "preset": (PRESETS, {"default": "auto"}),
             },
         }
 
@@ -324,7 +312,6 @@ class RigFitAssembleNeural:
         output_dir: str = "",
         skip_deform: bool = False,
         device: str = "cuda",
-        preset: str = "auto",
     ) -> tuple[str, Any, str]:
         base_str = _clean_path_str(base_mesh_path)
         if not base_str:
@@ -358,7 +345,7 @@ class RigFitAssembleNeural:
         }
 
         try:
-            stage_neural_scene(scene_dir, base_path, part_paths, views, preset=preset)
+            stage_scene(scene_dir, base_path, part_paths, views)
             report = assemble_scene(
                 scene_dir=scene_dir,
                 out_dir=out_root,
@@ -388,86 +375,12 @@ class RigFitAssembleNeural:
         metrics_payload = {
             **report_dict,
             "glb": glb_path,
-            "preset": preset,
             "skip_deform": bool(skip_deform),
             "device": device,
             "part_count": len(part_paths),
         }
         metrics_json = json.dumps(metrics_payload, indent=2, default=_json_default)
         return (glb_path, preview_image, metrics_json)
-
-
-class RigFitFitCPU:
-    """Zero-GPU contact fitting, skinning transfer, and hidden-face culling using core rigfit."""
-
-    CATEGORY = CATEGORY
-    RETURN_TYPES = ("STRING", "STRING")
-    RETURN_NAMES = ("glb_path", "report_json")
-    FUNCTION = "fit_parts"
-    OUTPUT_NODE = True
-
-    @classmethod
-    def INPUT_TYPES(cls) -> dict[str, dict[str, Any]]:
-        return {
-            "required": {
-                "base_mesh_path": ("STRING", {"default": "", "multiline": False}),
-                "parts_dir_or_paths": ("STRING", {"default": "", "multiline": True}),
-                "part_mode": (PART_MODES, {"default": "auto"}),
-                "contact": (CONTACT_SOLVERS, {"default": "S5"}),
-                "weights": (WEIGHT_SOLVERS, {"default": "W2"}),
-                "culling": (CULLING_SOLVERS, {"default": "C2"}),
-                "output_path": ("STRING", {"default": "", "multiline": False}),
-            },
-        }
-
-    def fit_parts(
-        self,
-        base_mesh_path: str,
-        parts_dir_or_paths: str,
-        part_mode: str = "auto",
-        contact: str = "S5",
-        weights: str = "W2",
-        culling: str = "C2",
-        output_path: str = "",
-    ) -> tuple[str, str]:
-        import rigfit
-
-        base_str = _clean_path_str(base_mesh_path)
-        if not base_str:
-            raise ValueError("base_mesh_path must not be empty")
-        base_path = Path(base_str)
-        if not base_path.is_file():
-            raise FileNotFoundError(f"Base mesh file not found: {base_path}")
-
-        part_paths = parse_part_paths(parts_dir_or_paths, exclude_path=base_path)
-        resolved_mode = "seat" if part_mode == "auto" else part_mode
-
-        used_names: set[str] = set()
-        part_specs = tuple(
-            rigfit.PartSpec(
-                name=_unique_part_name(path.stem, used_names),
-                mesh=path,
-                mode=resolved_mode,
-            )
-            for path in part_paths
-        )
-
-        config = rigfit.FitConfig(contact=contact, weights=weights, culling=culling)
-
-        out_str = _clean_path_str(output_path)
-        if out_str:
-            out_file = Path(out_str)
-            if out_file.is_dir() or not out_file.suffix:
-                out_file = out_file / f"{_sanitize_name(base_path.stem, 'assembly')}_fitted.glb"
-        else:
-            base_stem = _sanitize_name(base_path.stem, fallback="assembly")
-            out_file = _default_output_root() / f"{base_stem}_fitted_{uuid4().hex[:8]}.glb"
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-
-        result = rigfit.fit(base_path, part_specs, config=config, output=out_file)
-        report_json = json.dumps(asdict(result.report), indent=2, default=_json_default)
-        exported = str(out_file) if out_file.exists() else ""
-        return (exported, report_json)
 
 
 class RigFitScanMeshFolder:
@@ -547,13 +460,11 @@ def _find_base_mesh(root: Path, top_meshes: list[Path], base_filename: str) -> P
 
 
 NODE_CLASS_MAPPINGS = {
-    "RigFitAssembleNeural": RigFitAssembleNeural,
-    "RigFitFitCPU": RigFitFitCPU,
+    "RigFitAssemble": RigFitAssemble,
     "RigFitScanMeshFolder": RigFitScanMeshFolder,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "RigFitAssembleNeural": "RigFit: Concept-Guided 3D Assembly",
-    "RigFitFitCPU": "RigFit: CPU Contact Fitting & Skinning",
+    "RigFitAssemble": "RigFit: Concept-Guided 3D Assembly",
     "RigFitScanMeshFolder": "RigFit: Scan Generated Parts Folder",
 }

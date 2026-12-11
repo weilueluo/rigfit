@@ -26,22 +26,12 @@ class RIGFIT_PT_main_panel(bpy.types.Panel):
         if props.parts_collection is None:
             inputs.label(text="Tip: or select part meshes in 3D View", icon="INFO")
 
-        mode_box = layout.box()
-        mode_box.label(text="Assembly Mode", icon="MODIFIER")
-        mode_box.prop(props, "mode", text="")
-
-        if props.mode == "CPU_FIT":
-            col = mode_box.column(align=True)
-            col.prop(props, "preset", text="Preset")
-            col.prop(props, "contact_solver", text="Contact")
-            col.prop(props, "weight_solver", text="Weights")
-            col.prop(props, "culling_solver", text="Culling")
-            col.prop(props, "preplaced", text="Keep Viewport Placement")
-        else:
-            col = mode_box.column(align=True)
-            col.prop(props, "concept_views_dir", text="Concept Views")
-            col.prop(props, "neural_device", text="Device")
-            col.prop(props, "neural_critic", text="Run VLM Critic")
+        settings = layout.box()
+        settings.label(text="Concept Views & Device", icon="IMAGE_DATA")
+        col = settings.column(align=True)
+        col.prop(props, "concept_views_dir", text="Concept Views")
+        col.prop(props, "device", text="Device")
+        col.prop(props, "run_critic", text="Run VLM Critic")
 
         actions = layout.column(align=True)
         run_row = actions.row()
@@ -58,7 +48,7 @@ class RIGFIT_PT_main_panel(bpy.types.Panel):
             status_box = layout.box()
             icon = (
                 "CHECKMARK"
-                if props.last_status in {"fitted", "completed"}
+                if props.last_status == "completed"
                 else "ERROR"
                 if props.last_status == "error"
                 else "INFO"
@@ -72,12 +62,6 @@ class RIGFIT_PT_main_panel(bpy.types.Panel):
                         f" -> {props.last_crossings_after}"
                     )
                 )
-            if props.last_p99_penetration_mm >= 0.0:
-                status_box.label(
-                    text=f"p99 Penetration: {props.last_p99_penetration_mm:.2f} mm"
-                )
-            if props.last_removed_faces >= 0:
-                status_box.label(text=f"Culled Faces: {props.last_removed_faces}")
             if props.last_duration_s >= 0.0:
                 status_box.label(text=f"Elapsed: {props.last_duration_s:.1f}s")
             if props.last_summary:

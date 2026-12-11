@@ -9,12 +9,6 @@ __all__ = ["StaticMeshCodec"]
 
 
 def _trimesh():
-    # Load Open3D before trimesh (which may pull in embreex's Embree/TBB DLLs
-    # and otherwise degrades Open3D RaycastingScene BVH commits by ~200x on Windows).
-    try:
-        import open3d  # noqa: F401
-    except ImportError:
-        pass
     import trimesh
 
     return trimesh

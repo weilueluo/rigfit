@@ -1,8 +1,15 @@
-"""Pure-NumPy unit tests for rigfit-neural V5.2 geometric invariants (no GPU or API required)."""
+"""Pure-NumPy unit tests for rigfit V5.2 geometric invariants (no GPU or API required)."""
 
 from __future__ import annotations
 
 import numpy as np
+import pytest
+
+
+def _require_gpu_deps() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("cv2")
+    pytest.importorskip("warp")
 
 
 def _normal_cov_cylinder_axis(normals: np.ndarray) -> np.ndarray | None:
@@ -155,15 +162,10 @@ def test_dual_depth_solidity_separates_hollow_shell_from_rigid_block() -> None:
 
 def test_bilateral_side_only_midline_centered_rule() -> None:
     """Symmetric non-mirrored parts visible only on both left & right profiles stay midline-centered."""
-    import sys
-    from pathlib import Path
     from types import SimpleNamespace
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     try:
-        from rigfit_neural.solve_pose import _is_midline_centered_2d as check_midline
+        from rigfit.pipeline.solve_pose import _is_midline_centered_2d as check_midline
     except ImportError:
         def check_midline(masks_vis, cal_views, b_mid, is_sym_mesh, mirror_pair) -> bool:
             if (not is_sym_mesh) or mirror_pair:
@@ -216,14 +218,9 @@ def test_2d_connected_anti_levitation_gate() -> None:
 
 def test_area_reliability_weights_prevents_edge_sliver_outvote() -> None:
     """Area-weighted orientation voting keeps 360-deg parts balanced and stops edge slivers outvoting face-on views."""
-    import sys
-    from pathlib import Path
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     try:
-        from rigfit_neural.solve_pose import _area_reliability_weights as area_weights
+        from rigfit.pipeline.solve_pose import _area_reliability_weights as area_weights
     except ImportError:
         def area_weights(masks_vis, vnames):
             areas = {vn: float(masks_vis[vn].sum()) if vn in masks_vis else 0.0 for vn in vnames}
@@ -261,15 +258,11 @@ def test_area_reliability_weights_prevents_edge_sliver_outvote() -> None:
 
 def test_mirror_midline_crossing_penalty_rejects_pigeon_toed_twin_overlap() -> None:
     """Mirrored bilateral parts crossing the sagittal midline incur a strong penalty."""
-    import sys
-    from pathlib import Path
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     try:
         import torch
-        from rigfit_neural.solve_pose import _mirror_midline_crossing_penalty
+
+        from rigfit.pipeline.solve_pose import _mirror_midline_crossing_penalty
 
         def midline_pen(pts_np: np.ndarray, side_u: np.ndarray, mid_side: float, side_sign: float, b_scale: float) -> float:
             return _mirror_midline_crossing_penalty(
@@ -309,14 +302,9 @@ def test_mirror_midline_crossing_penalty_rejects_pigeon_toed_twin_overlap() -> N
 
 def test_rigid_stage4_bounds_scales_smoothly_from_cloth_to_solid_hardware() -> None:
     """Solidity-gated Stage 4 bounds keep cloth flexible and lock rigid hardware against pitch/squash."""
-    import sys
-    from pathlib import Path
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     try:
-        from rigfit_neural.solve_pose import _rigid_stage4_bounds as rig_bounds
+        from rigfit.pipeline.solve_pose import _rigid_stage4_bounds as rig_bounds
     except ImportError:
         def rig_bounds(rig):
             r = float(np.clip(rig, 0.0, 1.0))
@@ -384,14 +372,11 @@ def test_multi_depth_tube_rigidity_separates_solid_rings_from_hollow_cloth() -> 
 def test_cardinal_cameras_right_handed_and_projection_consistent() -> None:
     """All 4 cardinal cameras must be strictly right-handed (det([right, up, -ray]) == +1)
     and world_to_px must match world_to_clip NDC conversion to <1e-5 px."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
-    from rigfit_neural.common import OrthoCamera, build_cardinal_axes
+
+    from rigfit.pipeline.common import OrthoCamera, build_cardinal_axes
 
     rng = np.random.default_rng(19)
     pts = rng.uniform(-0.8, 0.8, size=(32, 3)).astype(np.float32)
@@ -420,13 +405,9 @@ def test_cardinal_cameras_right_handed_and_projection_consistent() -> None:
 def test_diffeomorphic_bspline_warp_reproduces_linear_clamps_exterior_and_enforces_det() -> None:
     """Phase 1 cubic B-spline warp reproduces linear proportion shifts exactly inside [0,1],
     clamps with zero slope outside (preserving hats/cannons/soles), and guarantees det(J) >= 0.60."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.calibrate import (
+    from rigfit.pipeline.calibrate import (
         compute_warp_jacobian_det,
         cubic_bspline_basis_1d_np,
         enforce_diffeomorphic_warp,
@@ -466,13 +447,9 @@ def test_diffeomorphic_bspline_warp_reproduces_linear_clamps_exterior_and_enforc
 
 def test_prompt_point_yx_detection_and_normalization() -> None:
     """Phase 2 coordinate fix: [y, x] vs [x, y] prompt points normalize consistently to pixel (x, y)."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.grounding import _detect_points_are_yx, normalize_prompt_points_to_xy
+    from rigfit.pipeline.grounding import _detect_points_are_yx, normalize_prompt_points_to_xy
 
     # Box in top-left-to-bottom-right [ymin, xmin, ymax, xmax] = [100, 700, 300, 900] (top-right quadrant)
     box = [100, 700, 300, 900]
@@ -493,16 +470,13 @@ def test_prompt_point_yx_detection_and_normalization() -> None:
 
 def test_visual_hull_consistency_prunes_2d_leak_island_and_keeps_3d_object() -> None:
     """Phase 2 3D visual hull carves disconnected 2D leak islands while preserving 3D-consistent masks."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
-    from rigfit_neural.calibrate import CalibratedConceptView
-    from rigfit_neural.common import OrthoCamera, build_cardinal_axes
-    from rigfit_neural.grounding import (
+
+    from rigfit.pipeline.calibrate import CalibratedConceptView
+    from rigfit.pipeline.common import OrthoCamera, build_cardinal_axes
+    from rigfit.pipeline.grounding import (
         GroundingResult,
         PartGrounding,
         enforce_3d_visual_hull_consistency,
@@ -577,13 +551,9 @@ def test_visual_hull_consistency_prunes_2d_leak_island_and_keeps_3d_object() -> 
 
 def test_kinematic_classification_separates_rigid_draped_cantilever_and_floating() -> None:
     """Phase 2 filename-free kinematics separates mirror pairs, draped shells, cantilevers, and floating parts."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.grounding import classify_part_kinematics
+    from rigfit.pipeline.grounding import classify_part_kinematics
 
     # Mirror pair (boots/cannons/pods) -> always rigid
     assert classify_part_kinematics(2, 0.17, 0.10, 0.20, 0.18, 0.20, 0.0, 0.26) == ("rigid", "surface_contact")
@@ -598,14 +568,10 @@ def test_kinematic_classification_separates_rigid_draped_cantilever_and_floating
 
 def test_ortho_pnp_recovers_arbitrary_continuous_so3_multiview_and_singleview() -> None:
     """Phase 3 closed-form orthographic PnP recovers exact continuous SO(3) (non-90 deg), scale, and translation."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.common import OrthoCamera, build_cardinal_axes
-    from rigfit_neural.pnp_init import _rodrigues_np, solve_ortho_pnp_closed_form
+    from rigfit.pipeline.common import OrthoCamera, build_cardinal_axes
+    from rigfit.pipeline.pnp_init import _rodrigues_np, solve_ortho_pnp_closed_form
 
     axes = build_cardinal_axes(np.array([0.0, 0.0, 1.0]), np.array([0.0, -1.0, 0.0]))
     cams = [OrthoCamera(vn, r, u, d, np.array([0.05, -0.02, 0.40]), px_per_m=240.0, img_size=512)
@@ -641,14 +607,10 @@ def test_ortho_pnp_recovers_arbitrary_continuous_so3_multiview_and_singleview() 
 
 def test_ortho_pnp_ransac_rejects_gross_outliers_and_enforces_det_plus_one() -> None:
     """Phase 3 orthographic RANSAC PnP recovers true continuous SO(3) pose despite 40% gross outliers."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.common import OrthoCamera, build_cardinal_axes
-    from rigfit_neural.pnp_init import _rodrigues_np, solve_ortho_pnp_ransac
+    from rigfit.pipeline.common import OrthoCamera, build_cardinal_axes
+    from rigfit.pipeline.pnp_init import _rodrigues_np, solve_ortho_pnp_ransac
 
     axes = build_cardinal_axes(np.array([0.0, 0.0, 1.0]), np.array([0.0, -1.0, 0.0]))
     cams = [OrthoCamera(vn, r, u, d, np.zeros(3), px_per_m=220.0, img_size=512)
@@ -681,14 +643,11 @@ def test_ortho_pnp_ransac_rejects_gross_outliers_and_enforces_det_plus_one() -> 
 
 def test_typed_kinematic_specs_enforce_sim3_and_disable_seating_for_floating_cantilevers() -> None:
     """Phase 4 typed kinematics enforces strict Sim(3) for rigid/mirror, <1.25x for draped, and blocks seating on floating/cantilever."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
-    from rigfit_neural.kinematics import apply_typed_scale, build_part_kinematic_spec
+
+    from rigfit.pipeline.kinematics import apply_typed_scale, build_part_kinematic_spec
 
     # 1. Floating halo -> rigid Sim(3) (aniso==1.000), seating disabled, cage deform disabled
     halo = build_part_kinematic_spec("rigid", "detached_floating", rig_geom=0.5, mirror_pair=False)
@@ -721,23 +680,19 @@ def test_typed_kinematic_specs_enforce_sim3_and_disable_seating_for_floating_can
 
 def test_scene_normalization_and_scale_invariant_camera_and_bvh() -> None:
     """Bucket B1: SceneNormalization, OrthoCamera.effective_z_half, and WarpMeshBVH work at 0.01x and 50x scales."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
     import trimesh
-    from rigfit_neural.common import (
+
+    from rigfit.core.types import Mesh
+    from rigfit.pipeline.common import (
         CANONICAL_BASE_DIAG,
         OrthoCamera,
         build_cardinal_axes,
         compute_scene_normalization,
     )
-    from rigfit_neural.warp_bvh import WarpMeshBVH
-
-    from rigfit.core.types import Mesh
+    from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
     tm_unit = trimesh.creation.box(extents=[1.0, 1.0, 1.0])
     v0 = np.asarray(tm_unit.vertices, dtype=np.float64)
@@ -779,14 +734,11 @@ def test_scene_normalization_and_scale_invariant_camera_and_bvh() -> None:
 
 def test_welded_open_edge_fraction_invariant_to_uv_seams_and_scale() -> None:
     """Bucket B1: Welded watertight check ignores UV-seam vertex splits at any scale and detects open shells."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import trimesh
-    from rigfit_neural.common import _mesh_open_edge_fraction
+
+    from rigfit.pipeline.common import _mesh_open_edge_fraction
 
     sphere = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
     # Break every triangle into completely unshared vertices (simulating aggressive UV seams)
@@ -805,15 +757,12 @@ def test_welded_open_edge_fraction_invariant_to_uv_seams_and_scale() -> None:
 
 def test_local_base_limb_axis_requires_lumen_enclosure_and_rejects_external_tubes() -> None:
     """Bucket B2: Coaxial sleeves align with the enclosed limb; transverse external cannons & floating rings do not."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import trimesh
-    from rigfit_neural.solve_pose import _local_base_limb_axis
-    from rigfit_neural.warp_bvh import WarpMeshBVH
+
+    from rigfit.pipeline.solve_pose import _local_base_limb_axis
+    from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
     limb = trimesh.creation.cylinder(radius=0.12, height=1.2, sections=32)
     limb = limb.subdivide()
@@ -847,15 +796,12 @@ def test_local_base_limb_axis_requires_lumen_enclosure_and_rejects_external_tube
 
 def test_convex_hull_fill_open_shell_and_multiview_floating_gap_robustness() -> None:
     """Bucket B3: Winding-number convex-hull fill works on open meshes; floating gap requires >= 2 views."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import trimesh
-    from rigfit_neural.grounding import compute_convex_hull_fill, robust_multiview_floating_gap
-    from rigfit_neural.warp_bvh import WarpMeshBVH
+
+    from rigfit.pipeline.grounding import compute_convex_hull_fill, robust_multiview_floating_gap
+    from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
     # Solid watertight sphere -> fill ~ 1.0
     sphere = trimesh.creation.icosphere(subdivisions=3, radius=0.5)
@@ -888,14 +834,11 @@ def test_convex_hull_fill_open_shell_and_multiview_floating_gap_robustness() -> 
 
 def test_augmented_lagrangian_duals_escalate_only_violated_constraints() -> None:
     """Phase 4 AL duals increase multipliers only for active violations and stay stationary when feasible."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
-    from rigfit_neural.kinematics import AugmentedLagrangianDuals
+
+    from rigfit.pipeline.kinematics import AugmentedLagrangianDuals
 
     al = AugmentedLagrangianDuals(n_parts=2, n_layer_edges=1, device="cpu", update_every=24)
     lam0_pen = al.lam_pen.clone()
@@ -920,17 +863,13 @@ def test_augmented_lagrangian_duals_escalate_only_violated_constraints() -> None
 def test_stage5_rigid_bypass_preserves_exact_edge_lengths_and_micro_seats() -> None:
     """Phase 5: rigid_micro_seat_surface_contact preserves exact pairwise edge lengths (0% distortion)
     and leaves shallowly seated rigid meshes untouched."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
-    from rigfit_neural.deform import rigid_micro_seat_surface_contact
-    from rigfit_neural.warp_bvh import WarpMeshBVH
 
     from rigfit.core.types import Mesh
+    from rigfit.pipeline.deform import rigid_micro_seat_surface_contact
+    from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
     if not torch.cuda.is_available():
         return
@@ -979,18 +918,14 @@ def test_stage5_rigid_bypass_preserves_exact_edge_lengths_and_micro_seats() -> N
 def test_rigid_sim3_micro_fit_clears_enclosing_mirror_sleeves_with_zero_distortion() -> None:
     """Rigid Sim(3) micro-fit clears symmetric limb-enclosing sleeves via bounded uniform scale
     with 0% relative mesh distortion and exact bilateral mirror symmetry."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
     import trimesh
-    from rigfit_neural.deform import rigid_sim3_micro_fit
-    from rigfit_neural.warp_bvh import WarpMeshBVH
 
     from rigfit.core.types import Mesh
+    from rigfit.pipeline.deform import rigid_sim3_micro_fit
+    from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
     if not torch.cuda.is_available():
         return
@@ -1036,17 +971,13 @@ def test_rigid_sim3_micro_fit_clears_enclosing_mirror_sleeves_with_zero_distorti
 
 def test_eval_rigid_2d_iou_squeezes_4d_alpha_without_broadcasting() -> None:
     """Bucket A #1: _eval_rigid_2d_iou squeezes [V, H, W, 1] renderer alpha instead of broadcasting to 3D."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
     from types import SimpleNamespace
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
     import torch
-    from rigfit_neural.deform import _eval_rigid_2d_iou
 
     from rigfit.core.types import Mesh
+    from rigfit.pipeline.deform import _eval_rigid_2d_iou
 
     class _FakeRen:
         def render_views_vcol(self, cat_v, cat_f, vc, vn_z, cams, resolution=256, **_kw):
@@ -1070,13 +1001,9 @@ def test_eval_rigid_2d_iou_squeezes_4d_alpha_without_broadcasting() -> None:
 
 def test_vol_cage_dihedral_edge_adjacency_distinguishes_flat_vs_creased() -> None:
     """Bucket A #2: _compute_vertex_crease_ratio pairs true face neighbors (np.tile, not np.repeat)."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.vol_cage import _compute_vertex_crease_ratio
+    from rigfit.pipeline.vol_cage import _compute_vertex_crease_ratio
 
     # Flat subdivided 3x3 grid -> EVERY shared edge has 0-deg dihedral -> crease ratio == 0.0 everywhere!
     xs, ys = np.meshgrid(np.linspace(0, 1, 4), np.linspace(0, 1, 4))
@@ -1104,15 +1031,10 @@ def test_vol_cage_dihedral_edge_adjacency_distinguishes_flat_vs_creased() -> Non
 
 def test_transform_mesh_aniso_tangent_uses_forward_jacobian_and_stays_orthogonal() -> None:
     """Bucket A #5b: anisotropic scale transforms NORMAL by inverse-transpose and TANGENT by forward Jacobian."""
-    import sys
-    from pathlib import Path
-
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.common import transform_mesh_aniso
+    _require_gpu_deps()
 
     from rigfit.core.types import Mesh
+    from rigfit.pipeline.common import transform_mesh_aniso
 
     # Tilted plane normal n = (1, 1, 0)/sqrt(2), tangent t = (1, -1, 0)/sqrt(2) (strictly orthogonal: n.t == 0)
     s2 = 1.0 / np.sqrt(2.0)
@@ -1138,13 +1060,9 @@ def test_transform_mesh_aniso_tangent_uses_forward_jacobian_and_stays_orthogonal
 
 def test_sam_candidate_scoring_separates_raw_and_rectified_base_same_frames() -> None:
     """Bucket A #4: _score_sam_candidate scores box/FG in raw frame and base_same in rectified frame."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.grounding import _score_sam_candidate
+    from rigfit.pipeline.grounding import _score_sam_candidate
 
     H, W = 64, 64
     raw_fg = np.ones((H, W), dtype=bool)
@@ -1167,13 +1085,9 @@ def test_sam_candidate_scoring_separates_raw_and_rectified_base_same_frames() ->
 
 def test_explicit_mirror_metadata_does_not_misclassify_literal_suffix_part() -> None:
     """Bucket A #5a: explicit mirror_source metadata handles mirrors without breaking parts named *_mirror."""
-    import sys
-    from pathlib import Path
+    _require_gpu_deps()
 
-    bridge_root = str(Path(__file__).resolve().parents[1])
-    if bridge_root not in sys.path:
-        sys.path.insert(0, bridge_root)
-    from rigfit_neural.deform import _expand_layer_edges_for_mirrors
+    from rigfit.pipeline.deform import _expand_layer_edges_for_mirrors
 
     # A car genuinely has a single part named 'side_mirror' and another mirrored pair 'boot'/'boot_mirror'
     pnames = ["coat", "side_mirror", "boot", "boot_mirror"]

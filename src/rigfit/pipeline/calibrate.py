@@ -11,17 +11,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
-import nvdiffrast.torch as dr
 import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
-from rigfit.stages._vision_dense import OnnxDinoExtractor
-from rigfit_neural.common import (
+try:
+    import nvdiffrast.torch as dr
+except ImportError:  # pragma: no cover - optional CUDA renderer
+    dr = None
+
+from rigfit.pipeline.common import (
     CARDINAL_VIEWS,
     GpuMesh,
     NvDiffRenderer,
@@ -181,7 +185,7 @@ def _pad_to_square_resize(rgb: np.ndarray, size: int = 512) -> np.ndarray:
     return np.ascontiguousarray(rgb)
 
 
-def _extract_dino_hwc(extractor: OnnxDinoExtractor, imgs: list[np.ndarray]) -> np.ndarray:
+def _extract_dino_hwc(extractor: Any, imgs: list[np.ndarray]) -> np.ndarray:
     f = extractor.extract(imgs)  # (N, 768, 37, 37)
     return np.ascontiguousarray(f.transpose(0, 2, 3, 1), dtype=np.float32)
 
@@ -224,7 +228,7 @@ def calibrate_base_to_concepts(
     concepts_raw: dict[str, np.ndarray],
     up: np.ndarray,
     fwd: np.ndarray,
-    extractor: OnnxDinoExtractor,
+    extractor: Any,
     ren: NvDiffRenderer,
     img_size: int = 512,
     save_proof: str | Path | None = None,
@@ -607,7 +611,7 @@ def _fit_diffeomorphic_base_warp(
     c_feats: np.ndarray,
     b_rgbs: list[np.ndarray],
     b_alps: list[np.ndarray],
-    extractor: OnnxDinoExtractor,
+    extractor: Any,
     img_size: int = 512,
     device: str = "cuda",
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[float], list[float]]:

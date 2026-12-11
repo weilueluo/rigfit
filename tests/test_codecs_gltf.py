@@ -11,8 +11,7 @@ import pytest
 from PIL import Image
 
 from rigfit.codecs.gltf import GltfCodec
-from rigfit.codecs.spec_io import load_spec
-from rigfit.core.types import Animation, Material, Texture, Track
+from rigfit.core.types import Animation, Material, SkinWeights, Texture, Track
 
 
 def _asset(humanoid):
@@ -76,15 +75,6 @@ def test_round_trip_skin_pbr_uv_animation(humanoid, tmp_path, ext):
             shutil.copyfile(path, destination)
 
 
-def test_manifest_rejects_bad_fields_and_loads_yaml(tmp_path):
-    path = tmp_path / "assembly.yaml"
-    path.write_text("base: b.glb\nparts:\n  - {name: x, mesh: p.obj, anchor: [1, 2, 3]}")
-    assert load_spec(path).parts[0].mesh == tmp_path / "p.obj"
-    path.write_text("base: b.glb\nparts:\n  - {name: x, mesh: p.obj, typo: 2}")
-    with pytest.raises(ValueError, match="unknown property"):
-        load_spec(path)
-
-
 @pytest.mark.parametrize("ext", [".obj", ".ply", ".stl"])
 def test_static_triangle_formats(box, tmp_path, ext):
     from rigfit.codecs.obj_stl import StaticMeshCodec
@@ -102,13 +92,15 @@ def test_static_triangle_formats(box, tmp_path, ext):
 
 def test_eight_influences_survive_export(box, tmp_path):
     from rigfit.core.types import Asset, Skeleton
-    from rigfit.stages.skinning import quantize
 
     sk = Skeleton(
         tuple(f"j{i}" for i in range(8)), [-1, *range(7)], np.repeat(np.eye(4)[None], 8, axis=0)
     )
     m = box()
-    m = replace(m, skin=quantize(np.tile(np.arange(1, 9), (len(m.vertices), 1)), 8))
+    n = len(m.vertices)
+    joints = np.tile(np.arange(8, dtype=np.uint16), (n, 1))
+    weights = np.tile(np.array([56, 48, 40, 32, 24, 20, 18, 17], dtype=np.uint8), (n, 1))
+    m = replace(m, skin=SkinWeights(joints, weights))
     path = tmp_path / "eight.gltf"
     codec = GltfCodec()
     codec.write(path, Asset((m,), sk))

@@ -15,16 +15,20 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
-import nvdiffrast.torch as dr
 import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.spatial import cKDTree
 
+try:
+    import nvdiffrast.torch as dr
+except ImportError:  # pragma: no cover - optional CUDA renderer
+    dr = None
+
 from rigfit.codecs.gltf import GltfCodec
 from rigfit.core.topology import join_meshes
 from rigfit.core.types import Mesh
-from rigfit_neural.warp_bvh import WarpMeshBVH
+from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
 
 def unit(v: np.ndarray) -> np.ndarray:
@@ -543,6 +547,12 @@ class NvDiffRenderer:
     """Persistent nvdiffrast CUDA renderer for fast single-view & multi-view Z-buffered rendering."""
 
     def __init__(self, device: str = "cuda"):
+        if dr is None:
+            raise ImportError(
+                "nvdiffrast is required for GPU differentiable rendering. "
+                "Install it separately: pip install --no-build-isolation "
+                "git+https://github.com/NVlabs/nvdiffrast.git"
+            )
         self.device = device
         self.ctx = dr.RasterizeCudaContext()
 

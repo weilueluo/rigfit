@@ -1,64 +1,58 @@
-"""Fit parts to rigged and static triangle meshes."""
+"""RigFit: Concept-guided multi-part 3D assembly and contact fitting."""
+
+from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .codecs import GltfCodec, StaticMeshCodec
 from .core.types import (
     Animation,
-    AssemblySpec,
     Asset,
-    ContactReport,
-    FitConfig,
-    FitReport,
-    FitResult,
     Material,
     Mesh,
-    PartSpec,
-    PlacementResult,
     Skeleton,
-    SkinResult,
     SkinWeights,
     Texture,
     Track,
-    View,
 )
 
+__version__ = "0.2.0"
+
 if TYPE_CHECKING:
-    from .pipeline import RigFitPipeline as RigFitPipeline
-    from .pipeline import fit as fit
-    from .ports import Registry as Registry
+    from .pipeline.common import NvDiffRenderer as NvDiffRenderer
+    from .pipeline.dino import TorchDinoExtractor as TorchDinoExtractor
+    from .pipeline.pipeline import assemble_scene as assemble_scene
 
 
-def __getattr__(name):
-    if name in ("RigFitPipeline", "fit"):
-        from . import pipeline
+def __getattr__(name: str):
+    if name == "assemble_scene":
+        from .pipeline.pipeline import assemble_scene
 
-        return getattr(pipeline, name)
-    if name == "Registry":
-        from .ports import Registry
+        return assemble_scene
+    if name == "TorchDinoExtractor":
+        from .pipeline.dino import TorchDinoExtractor
 
-        return Registry
-    raise AttributeError(name)
+        return TorchDinoExtractor
+    if name == "NvDiffRenderer":
+        from .pipeline.common import NvDiffRenderer
+
+        return NvDiffRenderer
+    raise AttributeError(f"module 'rigfit' has no attribute {name!r}")
 
 
 __all__ = [
     "Animation",
-    "AssemblySpec",
     "Asset",
-    "ContactReport",
-    "FitConfig",
-    "FitReport",
-    "FitResult",
+    "GltfCodec",
     "Material",
     "Mesh",
-    "PartSpec",
-    "PlacementResult",
-    "Registry",
-    "RigFitPipeline",
+    "NvDiffRenderer",
     "Skeleton",
-    "SkinResult",
     "SkinWeights",
+    "StaticMeshCodec",
     "Texture",
+    "TorchDinoExtractor",
     "Track",
-    "View",
-    "fit",
+    "__version__",
+    "assemble_scene",
 ]

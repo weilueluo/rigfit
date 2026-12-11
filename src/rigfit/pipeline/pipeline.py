@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from rigfit_neural.calibrate import calibrate_base_to_concepts
-from rigfit_neural.common import (
+from rigfit.pipeline.calibrate import calibrate_base_to_concepts
+from rigfit.pipeline.common import (
     NvDiffRenderer,
     build_gpu_mesh,
     compute_scene_normalization,
@@ -19,11 +19,11 @@ from rigfit_neural.common import (
     split_disjoint_bilateral_pair,
     unit,
 )
-from rigfit_neural.critic import critique_assembly_stage6
-from rigfit_neural.deform import deform_contact_stage5, export_assembled_glb
-from rigfit_neural.dino import TorchDinoExtractor
-from rigfit_neural.grounding import ground_parts_multiview
-from rigfit_neural.solve_pose import (
+from rigfit.pipeline.critic import critique_assembly_stage6
+from rigfit.pipeline.deform import deform_contact_stage5, export_assembled_glb
+from rigfit.pipeline.dino import TorchDinoExtractor
+from rigfit.pipeline.grounding import ground_parts_multiview
+from rigfit.pipeline.solve_pose import (
     _detect_tube_axis,
     _local_base_limb_axis,
     build_posed_meshes,

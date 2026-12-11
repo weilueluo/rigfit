@@ -27,21 +27,21 @@ from scipy import sparse
 from rigfit.codecs.gltf import GltfCodec
 from rigfit.core.topology import vertex_normals, weld
 from rigfit.core.types import Asset, Mesh
-from rigfit_neural.calibrate import CalibratedConceptView
-from rigfit_neural.common import (
+from rigfit.pipeline.calibrate import CalibratedConceptView
+from rigfit.pipeline.common import (
     CARDINAL_VIEWS,
     NvDiffRenderer,
     build_gpu_mesh,
 )
-from rigfit_neural.crossings import (
+from rigfit.pipeline.crossings import (
     _topological_order,
     audit_full_stack_crossings,
     count_intermesh_crossings,
 )
-from rigfit_neural.grounding import GroundingResult
-from rigfit_neural.kinematics import PartKinematicSpec, build_part_kinematic_spec
-from rigfit_neural.vol_cage import build_volumetric_cage
-from rigfit_neural.warp_bvh import WarpMeshBVH, warp_sdf
+from rigfit.pipeline.grounding import GroundingResult
+from rigfit.pipeline.kinematics import PartKinematicSpec, build_part_kinematic_spec
+from rigfit.pipeline.vol_cage import build_volumetric_cage
+from rigfit.pipeline.warp_bvh import WarpMeshBVH, warp_sdf
 
 ipctk.set_num_threads(min(8, os.cpu_count() or 4))
 
@@ -529,6 +529,7 @@ def deform_contact_stage5(
     device: str = "cuda",
     poses: dict | None = None,
     mirror_of: dict[str, str] | None = None,
+    trajectory: dict | None = None,
 ) -> DeformResult:
     """Run V5 Stage 5 rest-volume-preserving elastic contact adaptation + exact C++ ipctk polish."""
     t_all = time.perf_counter()
@@ -994,6 +995,12 @@ def deform_contact_stage5(
 
         opt = torch.optim.Adam(node_params, lr=0.0042 * b_scale)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_cage_steps, eta_min=0.08 * 0.0042 * b_scale)
+        traj_snap_steps: set[int] = set()
+        if trajectory is not None:
+            trajectory["stage5_cage_names"] = list(cage_names)
+            trajectory["stage5_rigid_names"] = list(rigid_names)
+            trajectory["stage5_cage_snapshots"] = []
+            traj_snap_steps = set(np.linspace(0, max(n_cage_steps - 1, 0), 8, dtype=int).tolist())
 
         for step in range(n_cage_steps):
             opt.zero_grad()
@@ -1190,6 +1197,17 @@ def deform_contact_stage5(
             torch.nn.utils.clip_grad_norm_(node_params, 0.03 * b_scale)
             opt.step()
             sched.step()
+            if trajectory is not None and step in traj_snap_steps:
+                with torch.no_grad():
+                    snap_verts = {
+                        meshes_in[idx].name: c.lift_highres(node_params[k]).vertices.astype(np.float32).copy()
+                        for k, (idx, c) in enumerate(cages)
+                    }
+                    trajectory["stage5_cage_snapshots"].append({
+                        "step": int(step),
+                        "loss": float(loss.detach().item()),
+                        "verts": snap_verts,
+                    })
 
         # Exact Polar-Jacobian High-Res Lift (~100k verts/part!)
         for k, (idx, c) in enumerate(cages):
@@ -1586,6 +1604,16 @@ def deform_contact_stage5(
         f"time={timing['total_s']:.2f}s  {cross_after}",
         flush=True,
     )
+
+    if trajectory is not None:
+        trajectory["stage5_cross_before"] = int(tot_before)
+        trajectory["stage5_cross_5a"] = int(tot_5a)
+        trajectory["stage5_cross_after"] = int(tot_after)
+        trajectory["stage5_cross_before_map"] = dict(cross_before)
+        trajectory["stage5_cross_after_map"] = dict(cross_after)
+        trajectory["stage5_stage4_verts"] = {n: stage4_by_name[n].vertices.astype(np.float32).copy() for n in pnames}
+        trajectory["stage5_5r_verts"] = {n: hi_by_name[n].vertices.astype(np.float32).copy() for n in rigid_names if n in hi_by_name}
+        trajectory["stage5_final_verts"] = {m.name: m.vertices.astype(np.float32).copy() for m in final_meshes}
 
     if save_proof is not None:
         _save_stage5_proof(base_mesh, final_meshes, cal_views, ren, Path(save_proof), mirror_source=mirror_source)

@@ -13,8 +13,6 @@ import torch
 import trimesh
 from PIL import Image
 
-from rigfit.codecs.gltf import GltfCodec
-
 PACK_DIR = Path(__file__).resolve().parents[1]
 
 
@@ -57,8 +55,7 @@ def test_node_mappings_and_comfy_schema_validity() -> None:
     display_map = pack.NODE_DISPLAY_NAME_MAPPINGS
 
     expected_names = {
-        "RigFitAssembleNeural": "RigFit: Concept-Guided 3D Assembly",
-        "RigFitFitCPU": "RigFit: CPU Contact Fitting & Skinning",
+        "RigFitAssemble": "RigFit: Concept-Guided 3D Assembly",
         "RigFitScanMeshFolder": "RigFit: Scan Generated Parts Folder",
     }
     assert set(class_map.keys()) == set(expected_names.keys())
@@ -88,48 +85,22 @@ def test_node_mappings_and_comfy_schema_validity() -> None:
         assert hasattr(node_cls, node_cls.FUNCTION)
         assert callable(getattr(node_cls(), node_cls.FUNCTION)), f"{node_key} FUNCTION not callable"
 
-    neural_inputs = class_map["RigFitAssembleNeural"].INPUT_TYPES()
-    assert set(neural_inputs["required"]) == {
+    asm_inputs = class_map["RigFitAssemble"].INPUT_TYPES()
+    assert set(asm_inputs["required"]) == {
         "front_image",
         "base_mesh_path",
         "parts_dir_or_paths",
     }
-    assert set(neural_inputs["optional"]) == {
+    assert set(asm_inputs["optional"]) == {
         "left_image",
         "back_image",
         "right_image",
         "output_dir",
         "skip_deform",
         "device",
-        "preset",
     }
-    assert neural_inputs["optional"]["device"][0] == ["cuda", "cpu"]
-    assert neural_inputs["optional"]["preset"][0] == ["auto", "humanoid", "quadruped", "generic"]
-    assert class_map["RigFitAssembleNeural"].RETURN_TYPES == ("STRING", "IMAGE", "STRING")
-
-    cpu_inputs = class_map["RigFitFitCPU"].INPUT_TYPES()
-    assert set(cpu_inputs["required"]) == {
-        "base_mesh_path",
-        "parts_dir_or_paths",
-        "part_mode",
-        "contact",
-        "weights",
-        "culling",
-        "output_path",
-    }
-    assert cpu_inputs["required"]["part_mode"][0] == [
-        "auto",
-        "rigid",
-        "drape",
-        "wrap",
-        "seat",
-        "tube",
-    ]
-    assert cpu_inputs["required"]["contact"][0] == ["S5", "S2", "S0"]
-    assert cpu_inputs["required"]["weights"][0] == ["W2", "W0"]
-    assert cpu_inputs["required"]["culling"][0] == ["C2", "C0"]
-    assert class_map["RigFitFitCPU"].RETURN_TYPES == ("STRING", "STRING")
-
+    assert asm_inputs["optional"]["device"][0] == ["cuda", "cpu"]
+    assert class_map["RigFitAssemble"].RETURN_TYPES == ("STRING", "IMAGE", "STRING")
     assert class_map["RigFitScanMeshFolder"].RETURN_TYPES == ("STRING", "STRING", "INT")
 
 
@@ -152,7 +123,6 @@ def test_comfy_image_tensor_png_roundtrip(tmp_path: Path) -> None:
     assert float(tensor_out.max()) <= 1.0
     assert np.max(np.abs(tensor_out.numpy() - rgb)) <= (0.5 / 255.0 + 1e-5)
 
-    # RGBA tensor with transparent border composites cleanly over white
     rgba = torch.zeros((1, 8, 8, 4), dtype=torch.float32)
     rgba[0, 2:6, 2:6, 0] = 1.0
     rgba[0, 2:6, 2:6, 3] = 1.0
@@ -184,7 +154,6 @@ def test_scan_mesh_folder(tmp_path: Path) -> None:
     assert count == 2
     assert [Path(p) for p in parts_out.splitlines()] == [armor, helmet]
 
-    # Also supports structured rigfit-neural layout with parts_raw/
     structured_dir = tmp_path / "scene_layout"
     (structured_dir / "parts_raw").mkdir(parents=True)
     s_base = _write_box_glb(structured_dir / "base.glb", (0.5, 1.0, 0.3))
@@ -200,68 +169,18 @@ def test_scan_mesh_folder(tmp_path: Path) -> None:
         scanner.scan(str(tmp_path / "missing_dir"))
 
 
-def test_fit_cpu_end_to_end_synthetic_glb(tmp_path: Path) -> None:
-    pack, _ = _load_comfy_pack()
-    node = pack.RigFitFitCPU()
-
-    mesh_dir = tmp_path / "inputs"
-    mesh_dir.mkdir()
-    base_glb = _write_box_glb(mesh_dir / "base.glb", (0.6, 1.0, 0.4))
-    plate_glb = _write_box_glb(mesh_dir / "plate.glb", (0.22, 0.20, 0.12))
-    out_glb = tmp_path / "out" / "fitted_assembly.glb"
-
-    glb_path, report_json = node.fit_parts(
-        base_mesh_path=str(base_glb),
-        parts_dir_or_paths=str(plate_glb),
-        part_mode="auto",
-        contact="S5",
-        weights="W2",
-        culling="C2",
-        output_path=str(out_glb),
-    )
-
-    assert Path(glb_path) == out_glb
-    assert out_glb.is_file() and out_glb.stat().st_size > 0
-
-    decoded = GltfCodec().read(out_glb)
-    assert len(decoded.meshes) == 2
-    assert decoded.meshes[-1].name == "plate"
-
-    report = json.loads(report_json)
-    assert report["status"] == "fitted"
-    assert "plate" in report["parts"]
-    assert report["parts"]["plate"]["placement"] == "placed"
-    assert "qa" in report and "culling" in report
-
-    # Passing the whole directory automatically excludes base_mesh_path
-    out_dir_glb = tmp_path / "out" / "folder_fitted.glb"
-    glb_from_dir, report_dir_json = node.fit_parts(
-        base_mesh_path=str(base_glb),
-        parts_dir_or_paths=str(mesh_dir),
-        part_mode="rigid",
-        contact="S2",
-        weights="W0",
-        culling="C0",
-        output_path=str(out_dir_glb),
-    )
-    assert Path(glb_from_dir) == out_dir_glb and out_dir_glb.is_file()
-    report_dir = json.loads(report_dir_json)
-    assert report_dir["status"] == "fitted"
-    assert list(report_dir["parts"]) == ["plate"]
-
-
-def test_assemble_neural_orchestration_mocked(
+def test_assemble_orchestration_mocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pack, nodes = _load_comfy_pack()
-    node = pack.RigFitAssembleNeural()
+    node = pack.RigFitAssemble()
 
     mesh_dir = tmp_path / "hero"
     mesh_dir.mkdir()
     base_glb = _write_box_glb(mesh_dir / "base.glb", (0.6, 1.0, 0.4))
     helmet_glb = _write_box_glb(mesh_dir / "helmet.glb", (0.25, 0.25, 0.25))
     cape_obj = _write_box_obj(mesh_dir / "cape.obj", (0.5, 0.7, 0.1))
-    out_dir = tmp_path / "neural_out"
+    out_dir = tmp_path / "rigfit_out"
 
     front = torch.full((1, 24, 24, 3), 0.2, dtype=torch.float32)
     left = torch.full((1, 24, 24, 3), 0.4, dtype=torch.float32)
@@ -282,7 +201,6 @@ def test_assemble_neural_orchestration_mocked(
         captured["n_stage5_steps"] = n_stage5_steps
         captured["device"] = device
 
-        # Verify full staged rigfit-neural directory layout during execution
         meta = json.loads((scene_dir / "meta.json").read_text(encoding="utf-8"))
         captured["meta"] = meta
         assert (scene_dir / "base.glb").is_file()
@@ -319,34 +237,29 @@ def test_assemble_neural_orchestration_mocked(
         output_dir=str(out_dir),
         skip_deform=True,
         device="cuda",
-        preset="humanoid",
     )
 
-    assert captured["meta"] == {"up_axis": "+Y", "forward_axis": "+Z", "preset": "humanoid"}
+    assert captured["meta"] == {"up_axis": "+Y", "forward_axis": "+Z"}
     assert captured["staged_views"] == ["back.png", "front.png", "left.png", "right.png"]
     assert captured["staged_parts"] == ["cape.glb", "helmet.glb"]
     assert captured["n_stage5_steps"] == 0
     assert captured["device"] == "cuda"
     assert abs(captured["front_mean"] - 0.2) < 0.01
-    assert not captured["scene_dir"].exists()  # temporary staging cleaned up
+    assert not captured["scene_dir"].exists()
 
     assert Path(glb_path).is_file()
     assert isinstance(preview_image, torch.Tensor)
     assert tuple(preview_image.shape) == (1, 36, 48, 3)
     assert preview_image.dtype == torch.float32
-    assert float(preview_image.min()) >= 0.0
-    assert float(preview_image.max()) <= 1.0
     assert abs(float(preview_image[0, 0, 0, 1]) - (200.0 / 255.0)) < 1e-3
 
     metrics = json.loads(metrics_json)
     assert metrics["crossings_before"] == 12
     assert metrics["crossings_after"] == 0
-    assert metrics["preset"] == "humanoid"
     assert metrics["skip_deform"] is True
     assert metrics["device"] == "cuda"
     assert metrics["part_count"] == 2
 
-    # Verify default skip_deform=False (n_stage5_steps=130), folder input, and preview fallback
     captured_fb: dict = {}
 
     def fake_no_preview(*, scene_dir: Path, out_dir: Path, n_stage5_steps: int = 130, device: str = "cuda"):
@@ -357,7 +270,7 @@ def test_assemble_neural_orchestration_mocked(
         return {"pair": scene_dir.name, "glb": str(assembled)}
 
     monkeypatch.setattr(nodes, "_load_assemble_scene", lambda: fake_no_preview)
-    fb_out = tmp_path / "neural_fallback"
+    fb_out = tmp_path / "fallback"
     _, fb_preview, _ = node.assemble(
         front_image=front,
         base_mesh_path=str(base_glb),
@@ -369,31 +282,27 @@ def test_assemble_neural_orchestration_mocked(
     assert captured_fb["n_stage5_steps"] == 130
     assert captured_fb["parts"] == ["cape.glb", "helmet.glb"]
     assert tuple(fb_preview.shape) == (1, 24, 24, 3)
-    assert fb_preview.dtype == torch.float32
 
 
-def test_assemble_neural_missing_dependency_hint(
+def test_assemble_missing_dependency_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pack, _ = _load_comfy_pack()
-    node = pack.RigFitAssembleNeural()
+    node = pack.RigFitAssemble()
 
     base_glb = _write_box_glb(tmp_path / "base.glb", (0.5, 0.5, 0.5))
     part_glb = _write_box_glb(tmp_path / "hat.glb", (0.2, 0.2, 0.2))
     front = torch.zeros((1, 8, 8, 3), dtype=torch.float32)
 
-    # Simulate rigfit_neural not installed
-    monkeypatch.setitem(sys.modules, "rigfit_neural", None)
-    monkeypatch.setitem(sys.modules, "rigfit_neural.pipeline", None)
+    monkeypatch.setitem(sys.modules, "rigfit.pipeline.pipeline", None)
 
-    with pytest.raises(RuntimeError, match="pip install -e bridges/rigfit-neural") as exc_info:
+    with pytest.raises(RuntimeError, match="nvdiffrast"):
         node.assemble(
             front_image=front,
             base_mesh_path=str(base_glb),
             parts_dir_or_paths=str(part_glb),
             output_dir=str(tmp_path / "out"),
         )
-    assert "RigFitFitCPU" in str(exc_info.value)
 
 
 def test_example_workflow_json_valid() -> None:

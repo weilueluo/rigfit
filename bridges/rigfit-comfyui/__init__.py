@@ -6,8 +6,7 @@ if __package__:
     from .nodes import (
         NODE_CLASS_MAPPINGS,
         NODE_DISPLAY_NAME_MAPPINGS,
-        RigFitAssembleNeural,
-        RigFitFitCPU,
+        RigFitAssemble,
         RigFitScanMeshFolder,
     )
 else:
@@ -24,17 +23,15 @@ else:
 
     NODE_CLASS_MAPPINGS = _nodes.NODE_CLASS_MAPPINGS
     NODE_DISPLAY_NAME_MAPPINGS = _nodes.NODE_DISPLAY_NAME_MAPPINGS
-    RigFitAssembleNeural = _nodes.RigFitAssembleNeural
-    RigFitFitCPU = _nodes.RigFitFitCPU
+    RigFitAssemble = _nodes.RigFitAssemble
     RigFitScanMeshFolder = _nodes.RigFitScanMeshFolder
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",
-    "RigFitAssembleNeural",
-    "RigFitFitCPU",
+    "RigFitAssemble",
     "RigFitScanMeshFolder",
     "__version__",
 ]

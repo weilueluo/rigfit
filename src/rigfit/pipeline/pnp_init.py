@@ -17,11 +17,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from rigfit_neural.common import GpuMesh, NvDiffRenderer, OrthoCamera, unit
+from rigfit.pipeline.common import GpuMesh, NvDiffRenderer, OrthoCamera, unit
 
 if TYPE_CHECKING:
-    from rigfit_neural.calibrate import CalibratedConceptView
-    from rigfit_neural.dino import TorchDinoExtractor
+    from rigfit.pipeline.calibrate import CalibratedConceptView
+    from rigfit.pipeline.dino import TorchDinoExtractor
 
 
 def _rodrigues_np(w: np.ndarray) -> np.ndarray:

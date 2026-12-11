@@ -30,8 +30,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from rigfit_neural.calibrate import CalibratedConceptView
-from rigfit_neural.common import (
+from rigfit.pipeline.calibrate import CalibratedConceptView
+from rigfit.pipeline.common import (
     CARDINAL_VIEWS,
     GpuMesh,
     NvDiffRenderer,
@@ -568,7 +568,7 @@ def _segment_tasks_local_sam2(
         try:
             import transformers  # type: ignore
             if hasattr(transformers, "Sam2Model"):
-                from rigfit_neural.sam2_local import run_sam2_batch
+                from rigfit.pipeline.sam2_local import run_sam2_batch
                 run_sam2_batch(req_path, out_path, model_dir=sam2_model)
                 ran_ok = True
         except Exception:

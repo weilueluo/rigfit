@@ -14,14 +14,18 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import nvdiffrast.torch as dr
 import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
-from rigfit_neural.calibrate import CalibratedConceptView, _sobel_mag
-from rigfit_neural.common import (
+try:
+    import nvdiffrast.torch as dr
+except ImportError:  # pragma: no cover - optional CUDA renderer
+    dr = None
+
+from rigfit.pipeline.calibrate import CalibratedConceptView, _sobel_mag
+from rigfit.pipeline.common import (
     CARDINAL_VIEWS,
     GpuMesh,
     NvDiffRenderer,
@@ -32,15 +36,15 @@ from rigfit_neural.common import (
     transform_mesh_aniso,
     unit,
 )
-from rigfit_neural.grounding import GroundingResult, PartGrounding
-from rigfit_neural.kinematics import (
+from rigfit.pipeline.grounding import GroundingResult, PartGrounding
+from rigfit.pipeline.kinematics import (
     AugmentedLagrangianDuals,
     PartKinematicSpec,
     apply_typed_scale,
     build_part_kinematic_spec,
 )
-from rigfit_neural.pnp_init import propose_pnp_poses_dense_dino
-from rigfit_neural.warp_bvh import WarpMeshBVH, warp_sdf
+from rigfit.pipeline.pnp_init import propose_pnp_poses_dense_dino
+from rigfit.pipeline.warp_bvh import WarpMeshBVH, warp_sdf
 
 
 def _sobel_xy(img_nhwc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -558,6 +562,7 @@ def _init_single_part_stage3(
     override: dict | None = None,
     device: str = "cuda",
     force_mirror_pair: bool | None = None,
+    traj_out: dict | None = None,
 ) -> PartPose9DoF:
     """Stage 3: Visual-hull 3D bbox + global SO(3) nvdiffrast + oriented-edge + DINOv2 + ray-crossing search."""
     vnames = [vn for vn in CARDINAL_VIEWS if vn in cal_views]
@@ -579,21 +584,27 @@ def _init_single_part_stage3(
         and (not already_paired)
         and min(gm.sym_axes.values()) < 0.045
     ):
+        t_mir = {} if traj_out is not None else None
+        t_cen = {} if traj_out is not None else None
         p_mir = _init_single_part_stage3(
             pname, gm, pg, base_gpu, cal_views, grounding, up, fwd, ren,
             extractor=extractor, concept_dino_feats=concept_dino_feats, override=override,
-            device=device, force_mirror_pair=True,
+            device=device, force_mirror_pair=True, traj_out=t_mir,
         )
         p_cen = _init_single_part_stage3(
             pname, gm, pg, base_gpu, cal_views, grounding, up, fwd, ren,
             extractor=extractor, concept_dino_feats=concept_dino_feats, override=override,
-            device=device, force_mirror_pair=False,
+            device=device, force_mirror_pair=False, traj_out=t_cen,
         )
         sc_mir = _score_full_pair_stage3(p_mir, gm, pg, cal_views, grounding, b_mid, side_u, ren, device=device)
         sc_cen = _score_full_pair_stage3(p_cen, gm, pg, cal_views, grounding, b_mid, side_u, ren, device=device)
         if sc_cen > sc_mir + 0.04 and sc_cen > 0.15:
             print(f"  [stage3] {pname}: connected bilateral pair detected (single={sc_cen:.3f} > mirrored={sc_mir:.3f}) -> mirror_pair=False")
+            if traj_out is not None and t_cen is not None:
+                traj_out.update(t_cen)
             return p_cen
+        if traj_out is not None and t_mir is not None:
+            traj_out.update(t_mir)
         return p_mir
 
     mirror_pair = ((pg.instance_count == 2) and (not already_paired)) if force_mirror_pair is None else bool(force_mirror_pair)
@@ -1401,6 +1412,31 @@ def _init_single_part_stage3(
     bf = finalists[best_fi]
     fine_best = (bf[0] + fin_dino[best_fi], bf[1], bf[6], bf[7], bf[4], bf[8])
 
+    if traj_out is not None:
+        cands_rec = []
+        # Record diverse evaluated orientations from worst->best top candidates ending at winner
+        pool_rec = list(reversed(reranked[:8]))
+        for tot_sc, _db, itm in pool_rec:
+            cands_rec.append({
+                "rot": np.asarray(itm[1], dtype=np.float32).copy(),
+                "scale": np.asarray(itm[6], dtype=np.float32).copy(),
+                "trans": np.asarray(itm[7], dtype=np.float32).copy(),
+                "flip_raw_x": bool(itm[4]),
+                "score": float(tot_sc),
+                "is_pnp": bool(itm[9]),
+            })
+        cands_rec.append({
+            "rot": np.asarray(fine_best[1], dtype=np.float32).copy(),
+            "scale": np.asarray(fine_best[2], dtype=np.float32).copy(),
+            "trans": np.asarray(fine_best[3], dtype=np.float32).copy(),
+            "flip_raw_x": bool(fine_best[4]),
+            "score": float(fine_best[0]),
+            "is_pnp": False,
+        })
+        traj_out["hull_box"] = [vmin.astype(np.float32).copy(), vmax.astype(np.float32).copy()]
+        traj_out["mirror_pair"] = bool(mirror_pair)
+        traj_out["candidates"] = cands_rec
+
     return PartPose9DoF(
         name=pname,
         rot=fine_best[1],
@@ -1529,6 +1565,7 @@ def solve_poses_stages3_4(
     repair_overrides: dict[str, dict] | None = None,
     save_proof: str | Path | None = None,
     device: str = "cuda",
+    trajectory: dict | None = None,
 ) -> dict[str, PartPose9DoF]:
     """Run Stage 3 (Visual Hull + Global Orientation + DINOv2) followed by Stage 4 (Joint Z-Buffered 9-DoF + Bidirectional SDF)."""
     torch.manual_seed(42)
@@ -1559,12 +1596,30 @@ def solve_poses_stages3_4(
     # ==================== STAGE 3: GLOBAL INITIALIZATION ====================
     ov_map = repair_overrides or {}
     poses: dict[str, PartPose9DoF] = {}
+    if trajectory is not None:
+        trajectory["part_order"] = list(part_order)
+        trajectory["side_u"] = side_u.astype(np.float32).copy()
+        trajectory["mid_side"] = float(mid_side)
+        trajectory["stage3"] = {}
+        trajectory["stage4_steps"] = []
     for pname in part_order:
+        t_part = {} if trajectory is not None else None
         poses[pname] = _init_single_part_stage3(
             pname, parts_gpu[pname], grounding.parts[pname], base_gpu, cal_views, grounding, up, fwd, ren,
-            extractor=extractor, concept_dino_feats=concept_dino_feats, override=ov_map.get(pname), device=device,
+            extractor=extractor, concept_dino_feats=concept_dino_feats, override=ov_map.get(pname),
+            device=device, traj_out=t_part,
         )
         p = poses[pname]
+        if trajectory is not None and t_part is not None:
+            t_part["winner"] = {
+                "rot": p.rot.astype(np.float32).copy(),
+                "scale": p.scale.astype(np.float32).copy(),
+                "trans": p.trans.astype(np.float32).copy(),
+                "flip_raw_x": bool(p.flip_raw_x),
+                "mirror_pair": bool(p.mirror_pair),
+                "score": float(p.stage3_score),
+            }
+            trajectory["stage3"][pname] = t_part
         print(
             f"  [Stage 3] {pname:18s}: score={p.stage3_score:+.3f} scale={p.scale[0]:.3f} "
             f"t={np.round(p.trans,3).tolist()} mir={p.mirror_pair} flip={p.flip_raw_x} cross={p.ray_crossings}",
@@ -2401,6 +2456,31 @@ def solve_poses_stages3_4(
         loss_sil = loss_joint_seg + 0.90 * loss_dt
         loss_al = loss_al_geom + loss_seat
         loss = loss_sil + loss_photo + loss_al + loss_kin
+        if trajectory is not None:
+            with torch.no_grad():
+                step_ious: dict[str, float] = {}
+                step_poses: dict[str, dict] = {}
+                for ki_t, pn_t in enumerate(part_order):
+                    pc_t = pred_cls[..., ki_t + 1] > 0.5
+                    tc_t = target_onehot[..., ki_t + 1] > 0.5
+                    step_ious[pn_t] = float((pc_t & tc_t).sum().item()) / (
+                        float((pc_t | tc_t).sum().item()) + 1e-6
+                    )
+                    step_poses[pn_t] = {
+                        "rot": R_list[ki_t].detach().cpu().numpy().astype(np.float32),
+                        "scale": s_list[ki_t].detach().cpu().numpy().astype(np.float32),
+                        "trans": t_list[ki_t].detach().cpu().numpy().astype(np.float32),
+                    }
+                trajectory["stage4_steps"].append({
+                    "step": int(step),
+                    "loss_total": float(loss.detach().item()),
+                    "loss_sil": float(loss_sil.detach().item()),
+                    "loss_photo": float(loss_photo.detach().item()),
+                    "loss_al": float(loss_al.detach().item()),
+                    "mean_iou": float(np.mean(list(step_ious.values()))) if step_ious else 0.0,
+                    "per_part_iou": step_ious,
+                    "poses": step_poses,
+                })
         loss.backward()
         opt.step()
         sched.step()

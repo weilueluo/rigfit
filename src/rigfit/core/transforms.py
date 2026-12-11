@@ -16,7 +16,6 @@ __all__ = [
     "evaluate",
     "lbs",
     "mirror",
-    "pose_samples",
     "se3_exp",
     "se3_log",
     "so3_exp",
@@ -150,30 +149,3 @@ def animate(skeleton: Skeleton, clip: Animation, time: float):
     for j, parts in updates.items():
         local[j] = trs(*parts)
     return local
-
-
-def pose_samples(asset, config):
-    """Sample supplied poses, all clip key times, or a deterministic joint sweep."""
-    sk = asset.skeleton
-    if sk is None:
-        if config.poses or config.fit_pose is not None:
-            raise ValueError("static base cannot accept joint poses")
-        return ()
-    if config.poses:
-        return tuple(sk.palette(loc) for loc in config.poses)
-    if asset.animations:
-        return tuple(
-            sk.palette(animate(sk, clip, float(t)))
-            for clip in asset.animations
-            for t in np.unique(np.concatenate([tr.times for tr in clip.tracks]))
-        )
-    poses = []
-    for j in np.flatnonzero(sk.parents >= 0):
-        for sign in (-1, 1):
-            loc = sk.rest_local.copy()
-            axis = np.eye(3)[np.abs(unit(loc[j, :3, 3])).argmin()]
-            loc[j, :3, :3] = loc[j, :3, :3] @ so3_exp(
-                sign * np.deg2rad(config.sweep_degrees) * axis
-            )
-            poses.append(sk.palette(loc))
-    return tuple(poses) if config.sweep_degrees else ()

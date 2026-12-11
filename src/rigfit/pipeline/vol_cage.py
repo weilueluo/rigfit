@@ -11,7 +11,7 @@ from scipy.sparse.csgraph import connected_components
 
 from rigfit.core.topology import graph, unit, vertex_normals, weld
 from rigfit.core.types import Mesh
-from rigfit_neural.warp_bvh import WarpMeshBVH
+from rigfit.pipeline.warp_bvh import WarpMeshBVH
 
 # Checkerboard-alternating 5-tet decomposition of a unit cube with corner ordering:
 # 0:(0,0,0), 1:(1,0,0), 2:(0,1,0), 3:(1,1,0), 4:(0,0,1), 5:(1,0,1), 6:(0,1,1), 7:(1,1,1)

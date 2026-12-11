@@ -27,9 +27,9 @@ import numpy as np
 import torch
 
 from rigfit.core.types import Mesh
-from rigfit_neural.calibrate import CalibratedConceptView
-from rigfit_neural.common import CARDINAL_VIEWS, NvDiffRenderer, build_gpu_mesh, load_env
-from rigfit_neural.deform import _PART_COLORS
+from rigfit.pipeline.calibrate import CalibratedConceptView
+from rigfit.pipeline.common import CARDINAL_VIEWS, NvDiffRenderer, build_gpu_mesh, load_env
+from rigfit.pipeline.deform import _PART_COLORS
 
 _COLOR_NAMES = ["RED", "GREEN", "YELLOW", "ORANGE", "PURPLE", "BLUE"]
 

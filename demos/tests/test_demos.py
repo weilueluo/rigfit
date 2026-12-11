@@ -10,14 +10,14 @@ import sys
 from pathlib import Path
 
 import pytest
+import trimesh
 import yaml
+from PIL import Image
 
 try:
     import nbformat
 except ImportError:
     nbformat = None
-
-from rigfit.codecs.gltf import GltfCodec
 
 DEMOS_DIR = Path(__file__).resolve().parent.parent
 COLAB_NB_PATH = DEMOS_DIR / "colab_rigfit.ipynb"
@@ -78,8 +78,8 @@ def test_colab_notebook_valid_nbformat_and_syntax():
     assert len(code_cells) >= 4
     joined_code = "\n".join(_cell_source(c) for c in code_cells)
     assert "git clone" in joined_code
-    assert "rigfit.fit(" in joined_code
-    assert "rigfit-neural" in joined_code
+    assert "rigfit.cli" in joined_code
+    assert "assemble" in joined_code
     assert "google.colab" in joined_code
 
     for idx, cell in enumerate(code_cells):
@@ -89,17 +89,16 @@ def test_colab_notebook_valid_nbformat_and_syntax():
 
 def test_colab_synthetic_cell_runs_end_to_end(tmp_path, monkeypatch):
     raw = json.loads(COLAB_NB_PATH.read_text(encoding="utf-8"))
-    synth_cell = next(c for c in raw["cells"] if c.get("id") == "synthetic-cpu-demo")
+    synth_cell = next(c for c in raw["cells"] if c.get("id") == "synthetic-scene-demo")
     monkeypatch.chdir(tmp_path)
     ns: dict[str, object] = {}
-    exec(compile(_cell_source(synth_cell), "colab_rigfit.ipynb#synthetic-cpu-demo", "exec"), ns)
+    exec(compile(_cell_source(synth_cell), "colab_rigfit.ipynb#synthetic-scene-demo", "exec"), ns)
 
-    out_glb = Path(ns["OUTPUT_GLB"])  # type: ignore[arg-type]
-    assert out_glb.exists() and out_glb.stat().st_size > 0
-    result = ns["result"]
-    assert result.report.status == "fitted"
-    assert result.report.qa["placed"]["raw_crossings"] > 0
-    assert result.report.qa["fitted"]["raw_crossings"] == 0
+    scene_dir = Path(ns["SCENE_DIR"])  # type: ignore[arg-type]
+    assert (scene_dir / "meta.json").is_file()
+    assert (scene_dir / "base.glb").is_file()
+    assert len(list((scene_dir / "parts_raw").glob("*.glb"))) == 2
+    assert len(list((scene_dir / "views").glob("*.png"))) == 4
 
 
 def test_hf_space_readme_frontmatter_and_requirements():
@@ -121,79 +120,72 @@ def test_hf_space_readme_frontmatter_and_requirements():
     reqs = HF_REQS_PATH.read_text(encoding="utf-8")
     assert "gradio" in reqs
     assert "https://github.com/weilueluo/rigfit.git" in reqs
-    assert "[contact]" in reqs
+    assert "[gpu]" in reqs
 
 
-def test_hf_space_synthetic_and_cpu_fit_end_to_end(tmp_path):
+def test_hf_space_synthetic_and_mocked_assembly(tmp_path, monkeypatch):
     app = _load_hf_app_module()
 
-    base_path, part_paths, load_msg = app.generate_synthetic_example(work_dir=tmp_path)
+    base_path, part_paths, view_paths, load_msg = app.generate_synthetic_example(work_dir=tmp_path)
     assert Path(base_path).exists()
     assert len(part_paths) == 2
     assert all(Path(p).exists() for p in part_paths)
-    assert "synthetic_base.glb" in load_msg
+    assert set(view_paths.keys()) == {"front", "left", "back", "right"}
+    assert "base.glb" in load_msg
 
-    # Verify auto mode classifies open cloth tunic as drape and solid chest plate as rigid
-    modes = {Path(p).stem: app.infer_part_mode(p) for p in part_paths}
-    assert modes["tunic"] == "drape"
-    assert modes["chest_plate"] == "rigid"
+    info = app.inspect_glb(base_path)
+    assert info["mesh_count"] >= 1
 
-    glb_path, summary_md, report = app.run_cpu_fit(
+    monkeypatch.setattr(app, "_runtime_status", lambda: (True, "Mock CUDA GPU"))
+
+    def fake_assemble_scene(*, scene_dir: Path, out_dir: Path, run_critic: bool = False, device: str = "cuda"):
+        assert (scene_dir / "meta.json").is_file()
+        assert (scene_dir / "base.glb").is_file()
+        assert len(list((scene_dir / "parts_raw").glob("*.glb"))) == 2
+        assert len(list((scene_dir / "views").glob("*.png"))) == 4
+        out_glb = out_dir / f"{scene_dir.name}_assembled.glb"
+        trimesh.creation.box().export(out_glb)
+        Image.new("RGB", (32, 32), (100, 180, 120)).save(out_dir / "stage5_final.png")
+        return {
+            "glb": str(out_glb),
+            "crossings_before": 100,
+            "crossings_after": 0,
+            "total_s": 12.3,
+        }
+
+    monkeypatch.setattr(app, "_load_assemble_scene", lambda: fake_assemble_scene)
+
+    glb_out, proof_out, md, rep = app.run_assembly(
         base_file=base_path,
         part_files=part_paths,
-        part_mode="auto",
-        contact_solver="S5",
-        weight_solver="W2",
-        culling_solver="C2",
-        preset="generic",
-        preplaced=True,
-        work_dir=tmp_path,
+        front_img=view_paths["front"],
+        left_img=view_paths["left"],
+        back_img=view_paths["back"],
+        right_img=view_paths["right"],
+        work_dir=tmp_path / "run",
     )
-
-    assert glb_path is not None
-    out_file = Path(glb_path)
-    assert out_file.exists() and out_file.stat().st_size > 0
-
-    decoded = GltfCodec().read(out_file)
-    assert len(decoded.meshes) == 3  # base + tunic + chest_plate
-
-    assert report["status"] == "fitted"
-    assert report["before"]["raw_crossings"] > 0
-    assert report["after"]["raw_crossings"] < report["before"]["raw_crossings"]
-    assert report["after"]["raw_crossings"] == 0
-    assert report["after"]["clear_at_sample"] is True
-    assert report["reduction_pct"] == 100.0
-    assert report["resolved_modes"] == {"tunic": "drape", "chest_plate": "rigid"}
-    assert len(report["pairs"]) == 3
-    assert "Triangle Intersections" in summary_md
+    assert glb_out is not None and Path(glb_out).is_file()
+    assert proof_out is not None and Path(proof_out).is_file()
+    assert rep["status"] == "assembled"
+    assert rep["crossings_before"] == 100
+    assert rep["crossings_after"] == 0
+    assert "Assembly Complete" in md
 
 
-def test_hf_space_error_and_cpu_only_neural_fallback(tmp_path, monkeypatch):
+def test_hf_space_unavailable_gpu_and_missing_inputs(tmp_path, monkeypatch):
     app = _load_hf_app_module()
 
-    glb, md, rep = app.run_cpu_fit(None, None, work_dir=tmp_path)
-    assert glb is None
-    assert rep["status"] == "error"
-    assert "Input needed" in md
+    monkeypatch.setattr(app, "_runtime_status", lambda: (False, "CUDA GPU required."))
+    glb, proof, md, rep = app.run_assembly(None, None, None, work_dir=tmp_path)
+    assert glb is None and proof is None
+    assert rep["available"] is False
+    assert "CUDA GPU required" in md
 
-    monkeypatch.setattr(
-        app,
-        "_neural_runtime_status",
-        lambda: (False, "CUDA GPU required; use Tab 1 on CPU hardware."),
-    )
-    glb_n, proof_n, md_n, rep_n = app.run_neural_assembly(
-        base_file=None,
-        part_files=None,
-        front_img=None,
-        left_img=None,
-        back_img=None,
-        right_img=None,
-        work_dir=tmp_path,
-    )
-    assert glb_n is None
-    assert proof_n is None
-    assert rep_n["available"] is False
-    assert "CPU" in md_n
+    monkeypatch.setattr(app, "_runtime_status", lambda: (True, "Mock GPU"))
+    glb2, proof2, md2, rep2 = app.run_assembly(None, None, None, work_dir=tmp_path)
+    assert glb2 is None and proof2 is None
+    assert rep2["status"] == "error"
+    assert "Input Needed" in md2
 
 
 def test_hf_space_build_demo_or_gradio_guard():

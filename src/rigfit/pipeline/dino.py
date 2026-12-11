@@ -1,4 +1,4 @@
-"""Fast CUDA fp16 DINOv2 dense feature extractor for rigfit-neural."""
+"""Fast CUDA fp16 DINOv2 dense feature extractor for RigFit."""
 
 from __future__ import annotations
 

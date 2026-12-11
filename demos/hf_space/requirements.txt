@@ -1,7 +1,5 @@
 gradio==5.20.0
-rigfit[contact] @ git+https://github.com/weilueluo/rigfit.git
+rigfit[gpu] @ git+https://github.com/weilueluo/rigfit.git
 
-# Optional (GPU / ZeroGPU Spaces only — enables Tab 2 concept-guided neural assembly):
-# Install nvdiffrast + rigfit-neural in a CUDA environment:
+# Install NVIDIA nvdiffrast separately in a CUDA environment:
 #   pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffrast.git
-#   pip install "rigfit-neural @ git+https://github.com/weilueluo/rigfit.git#subdirectory=bridges/rigfit-neural"
