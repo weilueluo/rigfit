@@ -46,13 +46,29 @@ Works on characters, creatures, vehicles, and props — **no templates, no riggi
 
 ## How It Works
 
-1. **Align views** — Matches turnaround concept art to your base 3D model's camera angles and proportions.
-2. **Locate parts** — Finds where each part belongs across views, which layers sit on top, and left/right mirror pairs.
-3. **Find 3D orientation** — Matches visual features (DINOv2) to turn each unplaced part right-side-up automatically.
-4. **Refine pose** — Optimizes all parts together to match the concept silhouette, depth, and layering.
-5. **Remove clipping & export** — Fits cloth and armor cleanly off the body while keeping rigid parts undistorted, then exports a validated `.glb` with your original rig intact.
+```text
+  Turnaround Views ──▶ [1] Ortho Camera Calibration + Diffeomorphic Base Warp
+                             │
+                             ▼
+  Unplaced Parts   ──▶ [2] Multi-View 3D Grounding & Geometry Typing
+                             │
+                             ▼
+                       [3] Dense DINOv2 + Closed-Form Ortho PnP / RANSAC
+                             │
+                             ▼
+                       [4] Differentiable Joint Pose Optimization (nvdiffrast)
+                             │
+                             ▼
+                       [5] Rigid-Preserving Contact Fitting (Warp BVH + ipctk) ──▶ GLB
+```
 
-See [docs/architecture.md](docs/architecture.md) for the full technical design.
+1. **Camera Calibration & Base Warp** — Fits orthographic turnaround cameras (`front`, `left`, `back`, `right`) to the base mesh via differentiable silhouette alignment (`nvdiffrast`), and applies a regularized diffeomorphic 3D B-spline warp when concept proportions differ from the base.
+2. **Multi-View 3D Grounding & Geometry Typing** — Segments parts across views (VLM grounding + local SAM 2), enforces 3D visual-hull consistency, extracts front-to-back layer order and bilateral mirror pairs, and classifies each part as `rigid` vs. `draped_shell` from 3D/2D geometry.
+3. **Global `SO(3)` Initialization** — Matches dense multi-view DINOv2 patch descriptors from each unplaced part against the grounded concept regions and solves closed-form orthographic PnP + RANSAC to recover global orientation without local minima.
+4. **Joint Typed Pose Optimization** — Jointly optimizes all parts via differentiable silhouette, depth, and layer-order rendering (`nvdiffrast`) under an Augmented Lagrangian objective: strict `Sim(3)` on rigid/mirrored parts, bounded anisotropy on draped shells, and deterministic best-iterate rollback.
+5. **Rigid-Preserving Contact Fitting & Export** — Clears rigid-part collisions via symmetric `Sim(3)` micro-clearance against Warp GPU BVH signed distances (0% shape distortion), adapts only colliding zones of draped shells via a rest-anchored volumetric B-spline cage + exact C++ `ipctk` crossing polish, and exports a Khronos-validated modular `.glb` preserving the original skeleton and IBMs.
+
+See [docs/architecture.md](docs/architecture.md) for layer boundaries and module details.
 
 ---
 
